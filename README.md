@@ -2,7 +2,7 @@
 
 A B2B LinkedIn outbound system: outreach campaigns, lead management, a shared inbox and sales analytics in one place. Full stack, in TypeScript, on Postgres ([Neon](https://neon.com)).
 
-![Overview](docs/overview.png)
+![Dashboard](docs/overview.png)
 
 **Sending is simulated.** The people and companies are invented, and nothing reaches LinkedIn. Everything around that is real: the database, the scheduler, the limits, the API and the numbers. LinkedIn [restricts unapproved automation](https://www.linkedin.com/help/linkedin/answer/a1341387), so this project stops at a clean `Channel` interface instead of shipping a bot.
 
@@ -28,7 +28,7 @@ The first start creates the tables and the demo workspace.
 | Demo account | Password | Can |
 |---|---|---|
 | `admin@foreword.example` | `demo-admin` | Everything |
-| `rep@foreword.example` | `demo-rep` | Everything except limits, scoring, change log and reset |
+| `rep@foreword.example` | `demo-rep` | Everything except limits, scoring, team, webhooks, change log and reset |
 
 Press **Run 1 day** at the top to move the demo clock: invitations go out, people accept, replies arrive.
 
@@ -36,14 +36,18 @@ Other commands: `npm run dev` (API and client with reload), `npm test` (set `TES
 
 ## What it does
 
+- **Dashboard.** Six headline numbers against the period before, daily activity, the funnel from invitation to customer, what replies said, campaign performance, each sender's day and the money in the pipeline. Filter by period, campaign or sender.
 - **Campaigns.** Sequences of profile views, likes, one invitation and follow-up messages, with waits, variables, live previews and two-version tests.
-- **Leads.** Search, filters, CSV import with preview and duplicate checks, export, bulk actions, a fit score that shows its working, and a do-not-contact list.
-- **Inbox.** Replies from every sender, sorted by intent, with saved replies and meeting booking.
+- **Leads.** Search, filters, CSV import with preview and duplicate checks, export, bulk actions, tags, a fit score that shows its working, and a do-not-contact list.
+- **Inbox.** Replies from every sender, sorted by intent, with the lead's details beside the conversation, saved replies and meeting booking.
 - **Pipeline.** Warm reply to won or lost, by drag or menu.
-- **Analytics.** Funnel, weekly activity, and results by campaign, sender, industry and seniority.
+- **Analytics.** Funnel, weekly activity, and results by campaign, sender, industry and seniority, with a map of which groups accept.
 - **Senders.** Daily and weekly limits, working hours, warm-up for new accounts.
+- **Workspace.** Saved replies, team accounts, a change log, and signed webhooks that tell a CRM or automation tool about replies and deals.
+- **Find anything** with Ctrl or ⌘ + K.
 
 ![Campaign](docs/campaign.png)
+![Inbox](docs/inbox.png)
 ![Analytics](docs/analytics.png)
 
 ## How it is built
@@ -56,6 +60,7 @@ server/
   app.ts         REST API (Hono, validated with Zod)
   auth.ts        accounts, sessions, roles
   campaigns.ts leads.ts analytics.ts   queries and rules per area
+  webhooks.ts    delivery to other systems; post.ts makes the call and refuses private addresses
   domain/        pure functions: scoring, reply triage, templates, CSV, statistics
   db.ts          schema and query helpers; db.pg.ts connects to Neon, db.pglite.ts to embedded Postgres
 web/             React client
@@ -71,7 +76,8 @@ Decisions worth a look:
 - **Analytics follow people, not dates.** The funnel takes everyone invited in a period and asks how far those same people got.
 - **Version tests don't guess.** They need 50 sends a side and p < 0.05 before they name a winner. New wording starts with fresh results.
 - **The demo data is earned.** The seed plays twelve weeks through the real engine, so no chart has a made-up total.
-- **Security.** PBKDF2 password hashes, hashed session tokens in HttpOnly SameSite cookies, sign-in throttling, role checks on the server, JSON-only writes, a content security policy, and CSV export that defuses spreadsheet formulas.
+- **Webhooks don't lose events.** Each one keeps its own place in the event log, so a failed call is tried again on the next run, in order. Receivers may see an event twice and can tell by its `id`.
+- **Security.** PBKDF2 password hashes, hashed session tokens in HttpOnly SameSite cookies, sign-in throttling, role checks on the server, JSON-only writes, a content security policy, webhook calls that can't reach the server's own network, and CSV export that defuses spreadsheet formulas.
 
 ### The static demo
 
@@ -82,4 +88,4 @@ Decisions worth a look:
 - One workspace per database, and scheduling is in UTC.
 - Reply triage is a set of rules in English, not a language model. A person can correct any label.
 - `CLOCK=real` runs the worker on the wall clock, still with the simulated channel. A real provider would implement `Channel` with an inbox and an outbox table, which `open` and `close` are there for.
-- Accounts are created by the seed or the first run. There is no screen for managing them yet.
+- Foreword sends no email. An admin sets a new person's first password and passes it on.

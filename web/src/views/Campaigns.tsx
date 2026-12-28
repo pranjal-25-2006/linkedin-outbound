@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { Copy, Eye, MessageSquare, Pause, Play, Plus, ThumbsUp, Trash2, UserPlus } from 'lucide-react'
 import { api, day, num, pct, plural, refresh, useApi, type Any } from '../api'
-import { Confirm, fail, Field, Loading, Tag, toast, useBusy } from '../ui'
+import { Avatar, Confirm, fail, Field, Head, Loading, Panel, Person, Tag, toast, useBusy } from '../ui'
+import { Rate } from './Overview'
 import { go } from '../App'
 
 const START = {
@@ -14,13 +15,21 @@ const START = {
 }
 export function Campaigns() {
   const { data, error } = useApi<Any[]>('/campaigns')
+  const { data: senders } = useApi<Any[]>('/senders')
   const [busy, run] = useBusy()
   if (!data) return <Loading error={error} />
+  const sum = (k: string) => data.reduce((a, c) => a + c[k], 0), name = (id: number) => senders?.find((s) => s.id === id)?.name ?? ''
   return <>
-    <header className="head"><h1>Campaigns</h1><button className="primary" disabled={busy} onClick={() => run(async () => { const r = await api('POST', '/campaigns', START); refresh(); go(`campaign-${r.id}`) })}><Plus size={18} />New campaign</button></header>
-    <div className="scroll"><table className="stack"><thead><tr><th>Campaign</th><th>Status</th><th className="n">Leads</th><th className="n">Invited</th><th className="n">Accepted</th><th className="n">Replied</th><th className="n">Meetings</th><th className="n">Won</th></tr></thead>
-      <tbody>{data.map((c) => <tr key={c.id}><td data-l="Campaign"><a href={`#campaign-${c.id}`}><b>{c.name}</b></a><br /><span className="muted">{c.goal || (c.started_at ? `Started ${day(c.started_at)}` : 'Not started')}</span></td><td data-l="Status"><Tag of={c.status} /></td><td className="n" data-l="Leads">{num(c.enrolled)}</td><td className="n" data-l="Invited">{num(c.invited)}</td><td className="n" data-l="Accepted">{pct(c.accepted, c.invited)}</td><td className="n" data-l="Replied">{pct(c.replied, c.accepted)}</td><td className="n" data-l="Meetings">{c.meetings}</td><td className="n" data-l="Won">{c.won}</td></tr>)}</tbody></table></div>
-    <p className="muted">Accepted is a share of invitations. Replied is a share of acceptances, because only connections can be messaged.</p>
+    <Head title="Campaigns" sub={`${plural(data.filter((c) => c.status === 'active').length, 'campaign')} running, ${plural(sum('live'), 'lead')} in a sequence.`}><button className="primary" disabled={busy} onClick={() => run(async () => { const r = await api('POST', '/campaigns', START); refresh(); go(`campaign-${r.id}`) })}><Plus size={18} />New campaign</button></Head>
+    <dl className="strip">
+      <div><dt>Invited</dt><dd>{num(sum('invited'))}</dd><small>across every campaign</small></div>
+      <div><dt>Accepted</dt><dd>{pct(sum('accepted'), sum('invited'))}</dd><small>{num(sum('accepted'))} people</small></div>
+      <div><dt>Replied</dt><dd>{pct(sum('replied'), sum('accepted'))}</dd><small>{num(sum('replied'))} of those who accepted</small></div>
+      <div><dt>Meetings</dt><dd>{num(sum('meetings'))}</dd><small>{num(sum('won'))} won</small></div>
+    </dl>
+    <Panel><div className="scroll"><table className="stack"><thead><tr><th>Campaign</th><th>Status</th><th>Senders</th><th>Leads reached</th><th>Acceptance</th><th>Reply rate</th><th className="n">Meetings</th><th className="n">Won</th></tr></thead>
+      <tbody>{data.map((c) => <tr key={c.id}><td data-l="Campaign"><a href={`#campaign-${c.id}`}><b>{c.name}</b></a><small>{c.goal || (c.started_at ? `Started ${day(c.started_at)}` : 'Not started')}</small></td><td data-l="Status"><Tag of={c.status} /></td><td data-l="Senders"><span className="faces">{c.sender_ids.map((s: number) => <span key={s} title={name(s)}><Avatar name={name(s) || '?'} size={28} /></span>)}</span></td><td data-l="Reached"><div className="rate"><b>{num(c.invited)}</b><span className="muted">of {num(c.enrolled)}</span></div></td><td data-l="Acceptance"><Rate a={c.accepted} b={c.invited} color="var(--s2)" /></td><td data-l="Reply rate"><Rate a={c.replied} b={c.accepted} color="var(--s3)" /></td><td className="n" data-l="Meetings">{c.meetings}</td><td className="n" data-l="Won">{c.won}</td></tr>)}</tbody></table></div>
+    <p className="muted">Acceptance is a share of invitations. Reply rate is a share of acceptances, because only connections can be messaged.</p></Panel>
   </>
 }
 
@@ -43,7 +52,7 @@ export function CampaignPage({ id, onLead }: { id: number; onLead: (id: number) 
   const status = (s: string, msg: string) => run(async () => { if (draft) { await api('PUT', `/campaigns/${id}`, d); setDraft(null) } try { await api('POST', `/campaigns/${id}/status`, { status: s }); toast(msg) } finally { refresh() } })
   const move = (i: number, by: number) => edit((x) => { const [s] = x.steps.splice(i, 1); x.steps.splice(i + by, 0, s) })
   return <>
-    <a href="#campaigns">All campaigns</a>
+    <a className="crumb" href="#campaigns">All campaigns</a>
     <header className="head">
       <div><h1>{c.name}</h1><p className="row"><Tag of={c.status} /><span className="muted">{c.started_at ? `Started ${day(c.started_at)}` : 'Not started'}{c.goal && `. Goal: ${c.goal}`}</span></p></div>
       <div className="row">
@@ -57,9 +66,11 @@ export function CampaignPage({ id, onLead }: { id: number; onLead: (id: number) 
     {c.status === 'draft' && c.problems.length > 0 && !draft && <ul className="problems">{c.problems.map((p: string) => <li key={p}>{p}</li>)}</ul>}
     {!c.enrolled && c.status === 'draft' && <p className="notice">This campaign has no leads yet. <a href="#leads">Choose them in Leads</a>, then add them to it.</p>}
 
+    {c.invited > 0 && <dl className="strip stats">
+      <div><dt>Leads</dt><dd>{num(c.enrolled)}</dd><small>{num(c.live)} still in the sequence</small></div><div><dt>Accepted</dt><dd>{pct(c.accepted, c.invited)}</dd><small>{num(c.accepted)} of {num(c.invited)} invited</small></div>
+      <div><dt>Replied</dt><dd>{pct(c.replied, c.accepted)}</dd><small>{num(c.replied)} of {num(c.accepted)} accepted</small></div><div><dt>Meetings</dt><dd>{c.meetings}</dd><small>{c.won} won</small></div></dl>}
     <div className="editor">
-      <section>
-        <h2>Sequence</h2>
+      <Panel title="Sequence" note="What each lead gets, in order. It stops by itself when they reply.">
         {c.status === 'paused' && <p className="muted">Leads are part-way through, so steps are fixed. You can change wording and waits. New wording starts with fresh results.</p>}
         <ol className="steps">{d.steps.map((s: Any, i: number) => {
           const [label, Icon] = STEP[s.type]!, was = c.steps[i]
@@ -67,7 +78,7 @@ export function CampaignPage({ id, onLead }: { id: number; onLead: (id: number) 
             <p className="wait">{editable ? <label>{i ? 'Wait' : 'Start after'} <input id={`wait-${i}`} type="number" min={0} max={60} value={s.wait_days} onChange={(e) => edit((x) => { x.steps[i].wait_days = Math.min(60, Math.max(0, Math.round(+e.target.value) || 0)) })} /> days{i > 0 && d.steps[i - 1].type === 'invite' ? ' after they accept' : ''}</label>
               : `${i ? `Wait ${plural(s.wait_days, 'day')}` : s.wait_days ? `Starts after ${plural(s.wait_days, 'day')}` : 'Starts right away'}${i > 0 && d.steps[i - 1].type === 'invite' ? ' after they accept' : ''}`}</p>
             <div className="step">
-              <header><Icon size={18} /><h3>{label}</h3>
+              <header><span className="chip" style={{ '--c': `var(--${s.type === 'invite' ? 's1' : s.type === 'message' ? 's3' : 'mute'})` } as any}><Icon size={17} /></span><h3>{label}</h3>
                 {c.invited > 0 && was && <span className="muted">{num(was.done)} done{was.waiting ? `, ${num(was.waiting)} at this step` : ''}</span>}
                 {shape && <span className="tools"><button onClick={() => move(i, -1)} disabled={!i} aria-label={`Move step ${i + 1} up`}>↑</button><button onClick={() => move(i, 1)} disabled={i === d.steps.length - 1} aria-label={`Move step ${i + 1} down`}>↓</button><button aria-label={`Remove step ${i + 1}`} onClick={() => edit((x) => { x.steps.splice(i, 1) })}><Trash2 size={16} /></button></span>}</header>
               {(s.type === 'invite' || s.type === 'message') && <>
@@ -80,15 +91,14 @@ export function CampaignPage({ id, onLead }: { id: number; onLead: (id: number) 
           </li>
         })}</ol>
         {shape && d.steps.length < 12 && <div className="row">{Object.entries(STEP).map(([t, [l]]) => <button key={t} onClick={() => edit((x) => { x.steps.push({ type: t, wait_days: t === 'message' ? 3 : 1, variants: t === 'invite' || t === 'message' ? [{ body: '' }] : [] }) })}><Plus size={16} />{l}</button>)}</div>}
-      </section>
+      </Panel>
       <aside>
-        {c.invited > 0 && <section><h2>Results</h2><dl className="stats"><div><dt>Accepted</dt><dd>{pct(c.accepted, c.invited)}</dd><small>{num(c.accepted)} of {num(c.invited)}</small></div><div><dt>Replied</dt><dd>{pct(c.replied, c.accepted)}</dd><small>{num(c.replied)} of {num(c.accepted)}</small></div><div><dt>Meetings</dt><dd>{c.meetings}</dd><small>{c.won} won</small></div></dl></section>}
         {c.enrolled > 0 && <Enrolled id={id} c={c} onLead={onLead} />}
-        <section><h2>Details</h2>
+        <Panel title="Details">
           {editable ? <><Field label="Name"><input id="c-name" maxLength={80} value={d.name} onChange={(e) => edit((x) => { x.name = e.target.value })} /></Field>
             <Field label="Goal"><input id="c-goal" maxLength={200} value={d.goal} onChange={(e) => edit((x) => { x.goal = e.target.value })} /></Field></> : <p>{c.goal || 'No goal written.'}</p>}
           <fieldset disabled={!editable}><legend>Senders</legend>{senders?.map((s) => <label key={s.id} className="check"><input type="checkbox" id={`sender-${s.id}`} checked={d.sender_ids.includes(s.id)} onChange={(e) => edit((x) => { x.sender_ids = e.target.checked ? [...x.sender_ids, s.id] : x.sender_ids.filter((n: number) => n !== s.id) })} />{s.name}<span className="muted">{s.title}</span></label>)}</fieldset>
-        </section>
+        </Panel>
       </aside>
     </div>
     {draft && <div className="savebar"><span>Unsaved changes</span><button onClick={() => setDraft(null)}>Discard</button><button className="primary" disabled={busy} onClick={save}>Save</button></div>}
@@ -124,8 +134,8 @@ function Variant({ id, name, type, body, editable, sender, result, verdict, onCh
 
 function Enrolled({ id, c, onLead }: { id: number; c: Any; onLead: (id: number) => void }) {
   const { data } = useApi(`/leads?campaign=${id}&per=6&sort=recent`)
-  return <section><h2>{plural(c.enrolled, 'lead')}</h2>
+  return <Panel title={plural(c.enrolled, 'lead')}>
     <ul className="states">{c.states.sort((a: Any, b: Any) => b.n - a.n).map((s: Any) => <li key={s.state}><span>{STATE[s.state]}</span><b>{num(s.n)}</b><div className="track"><i style={{ width: `${(s.n / c.enrolled) * 100}%` }} /></div></li>)}</ul>
     <h3>Latest movement</h3>
-    <ul className="plain">{data?.rows.map((l: Any) => <li key={l.id}><button className="link" onClick={() => onLead(l.id)}>{l.first_name} {l.last_name}</button><Tag of={l.stage} /></li>)}</ul></section>
+    <ul className="plain">{data?.rows.map((l: Any) => <li key={l.id}><Person of={`${l.first_name} ${l.last_name}`} size={30} name={<button className="link" onClick={() => onLead(l.id)}>{l.first_name} {l.last_name}</button>} sub={l.company} /><Tag of={l.stage} /></li>)}</ul></Panel>
 }

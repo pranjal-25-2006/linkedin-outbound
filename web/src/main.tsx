@@ -8,7 +8,7 @@ import { setTransport } from './api'
 const root = document.getElementById('root')!
 async function start() {
   if (import.meta.env.MODE === 'demo') {
-    root.innerHTML = '<div class="boot"><p>Playing twelve weeks of outreach into the demo database…</p></div>'
+    root.innerHTML = '<div class="boot"><div class="loading"><i></i><i></i><i></i></div><p>Playing twelve weeks of outreach into the demo database…</p></div>'
     await new Promise((r) => setTimeout(r, 60)) // let that line paint first
     const { openDemo } = await import('./demo')
     setTransport(await openDemo())

@@ -33,19 +33,20 @@ export async function analytics(db: DB, s: Slice) {
   if (s.campaign) { w.push('campaign_id=?'); q.push(s.campaign) }
   if (s.sender) { w.push('sender_id=?'); q.push(s.sender) }
   const base = startOfWeek(s.from)
-  const [all, activity, campaigns, senders, industries, seniorities, intents] = await Promise.all([
+  const [all, activity, campaigns, senders, industries, seniorities, matrix, intents] = await Promise.all([
     funnel(db, s),
-    db.all(`SELECT (at-?::bigint)/?::bigint k, type, COUNT(*) n FROM events WHERE type IN ('invite','accept','reply') AND ${w.join(' AND ')} GROUP BY 1, 2`, base, 7 * DAY, ...q),
+    db.all(`SELECT (at-?::bigint)/?::bigint k, type, COUNT(*) n FROM events WHERE type IN ('invite','accept','reply','meeting') AND ${w.join(' AND ')} GROUP BY 1, 2`, base, 7 * DAY, ...q),
     by('c.id, c.name', 'JOIN campaigns c ON c.id=r.campaign_id', 'c.id'),
     by('n.id, n.name', 'JOIN senders n ON n.id=r.sender_id', 'n.id'),
     by('l.industry AS name', '', 'l.industry'),
     by('l.seniority AS name', '', 'l.seniority'),
+    by('l.industry, l.seniority', '', 'l.industry, l.seniority'),
     db.all(`${cte} SELECT v.first_intent intent, COUNT(*) n FROM reached r JOIN conversations v ON v.enrollment_id=r.enrollment_id WHERE r.replied GROUP BY 1 ORDER BY n DESC, 1`, ...p),
   ])
   const weeks: Row[] = []
-  for (let t = base; t < s.to; t += 7 * DAY) weeks.push({ week: t, invite: 0, accept: 0, reply: 0 })
+  for (let t = base; t < s.to; t += 7 * DAY) weeks.push({ week: t, invite: 0, accept: 0, reply: 0, meeting: 0 })
   for (const r of activity) if (weeks[r.k]) weeks[r.k]![r.type] = r.n
-  return { from: s.from, to: s.to, funnel: all, weeks, campaigns, senders, industries, seniorities, intents }
+  return { from: s.from, to: s.to, funnel: all, weeks, campaigns, senders, industries, seniorities, matrix, intents }
 }
 
 export const pipeline = (db: DB) => db.all(`SELECT l.id, l.first_name, l.last_name, l.title, l.company, l.stage, l.stage_at, l.deal_value, l.score, v.intent
@@ -84,7 +85,7 @@ export async function overview(db: DB, now: number, f: { days: number; campaign:
     db.all(`SELECT stage, COUNT(*) n, COALESCE(SUM(deal_value),0) value FROM leads WHERE stage IN ('meeting','proposal','won') GROUP BY stage`),
     db.all(`SELECT campaign_id, (at-?::bigint)/?::bigint k, COUNT(*) n FROM events WHERE type='accept' AND at>=? AND campaign_id IS NOT NULL GROUP BY 1, 2`, base, 7 * DAY, base),
     db.all(`SELECT e.id, e.at, e.type, e.lead_id, l.first_name, l.last_name, l.company, s.name sender FROM events e JOIN leads l ON l.id=e.lead_id LEFT JOIN senders s ON s.id=e.sender_id
-      WHERE e.type IN ('accept','reply','meeting','proposal','won') ORDER BY e.at DESC, e.id DESC LIMIT 8`),
+      WHERE e.type IN ('reply','meeting','proposal','won') ORDER BY e.at DESC, e.id DESC LIMIT 6`),
   ])
   const days: Row[] = []
   for (let t = start; t < to; t += DAY) days.push({ day: t, ...Object.fromEntries(DAILY.map((k) => [k, 0])) })
