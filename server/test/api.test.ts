@@ -1,0 +1,110 @@
+import { before, test } from 'node:test'
+import assert from 'node:assert/strict'
+import { openNodeDb } from '../db.node.ts'
+import { Auth, createUser } from '../auth.ts'
+import { Engine } from '../engine.ts'
+import { SimulatedChannel } from '../channel.ts'
+import { createApp } from '../app.ts'
+import { seedDemo } from '../seed.ts'
+
+const END = Date.UTC(2026, 11, 18, 14)
+const db = openNodeDb(':memory:')
+const engine = new Engine(db, new SimulatedChannel(db))
+const app = createApp({ db, engine, clockMode: 'simulated', auth: new Auth(db), reset: () => seedDemo(db, END) })
+const cookies: Record<string, string> = {}
+async function call(who: string, method: string, path: string, body?: unknown) {
+  const res = await app.request(`/api${path}`, { method, headers: { 'content-type': 'application/json', cookie: cookies[who] ?? '' }, body: body === undefined ? undefined : JSON.stringify(body) })
+  const text = await res.text()
+  return { status: res.status, headers: res.headers, data: res.headers.get('content-type')?.includes('json') ? JSON.parse(text) : text }
+}
+before(async () => {
+  await createUser(db, { email: 'a@x.example', name: 'Ada', role: 'admin', password: 'correct horse' })
+  await createUser(db, { email: 'r@x.example', name: 'Rex', role: 'rep', password: 'battery staple' })
+  seedDemo(db, END)
+  for (const [who, email, password] of [['admin', 'A@x.example', 'correct horse'], ['rep', 'r@x.example', 'battery staple']] as const) {
+    const r = await call('', 'POST', '/auth/login', { email, password })
+    assert.equal(r.status, 200)
+    assert.match(r.headers.get('set-cookie')!, /HttpOnly.*SameSite=Lax/i)
+    cookies[who] = r.headers.get('set-cookie')!.split(';')[0]!
+  }
+})
+
+test('nothing is readable without signing in', async () => {
+  for (const p of ['/me', '/leads', '/leads/1', '/inbox', '/analytics', '/leads/export']) assert.equal((await call('', 'GET', p)).status, 401, p)
+  cookies.fake = 'foreword_session=abc'
+  assert.equal((await call('fake', 'GET', '/me')).status, 401)
+})
+test('sign-in is limited after five wrong passwords, and sign-out ends the session', async () => {
+  for (let i = 0; i < 5; i++) assert.equal((await call('', 'POST', '/auth/login', { email: 'nobody@x.example', password: 'no' })).status, 401)
+  assert.equal((await call('', 'POST', '/auth/login', { email: 'nobody@x.example', password: 'no' })).status, 429)
+  const r = await call('', 'POST', '/auth/login', { email: 'r@x.example', password: 'battery staple' })
+  cookies.temp = r.headers.get('set-cookie')!.split(';')[0]!
+  await call('temp', 'POST', '/auth/logout', {})
+  assert.equal((await call('temp', 'GET', '/me')).status, 401)
+})
+test('requests that are not JSON are refused, which blocks cross-site forms', async () => {
+  const res = await app.request('/api/engine/reset', { method: 'POST', headers: { cookie: cookies.admin!, 'content-type': 'text/plain' }, body: '{}' })
+  assert.equal(res.status, 400)
+})
+test('reps can work but not change limits, scoring or the workspace', async () => {
+  assert.equal((await call('rep', 'PATCH', '/senders/1', { status: 'paused' })).status, 403)
+  assert.equal((await call('rep', 'PUT', '/scoring', {})).status, 403)
+  assert.equal((await call('rep', 'POST', '/engine/reset', {})).status, 403)
+  assert.equal((await call('rep', 'GET', '/audit')).status, 403)
+  assert.equal((await call('rep', 'POST', '/leads/1/notes', { body: 'Called.' })).status, 201)
+})
+test('a campaign goes from draft to sending', async () => {
+  const input = { name: 'New one', goal: '', sender_ids: [1], steps: [{ type: 'message', wait_days: 0, variants: [{ body: 'Hi {{firstName}}' }] }] }
+  const id = (await call('rep', 'POST', '/campaigns', input)).data.id
+  const bad = await call('rep', 'POST', `/campaigns/${id}/status`, { status: 'active' })
+  assert.equal(bad.status, 400)
+  assert.match(bad.data.error, /exactly one invitation/)
+  input.steps.unshift({ type: 'invite', wait_days: 0, variants: [{ body: '' }] })
+  assert.equal((await call('rep', 'PUT', `/campaigns/${id}`, input)).status, 200)
+  assert.match((await call('rep', 'POST', `/campaigns/${id}/status`, { status: 'active' })).data.error, /Add leads/)
+  const added = await call('rep', 'POST', '/leads/bulk', { filter: { available: '1', industry: 'Software' }, action: { type: 'enroll', campaign_id: id } })
+  assert.ok(added.data.added > 10)
+  assert.equal((await call('rep', 'POST', `/campaigns/${id}/status`, { status: 'active' })).status, 200)
+  await call('rep', 'POST', '/engine/advance', { hours: 96 })
+  assert.ok((await call('rep', 'GET', `/campaigns/${id}`)).data.invited > 0)
+  assert.equal((await call('rep', 'DELETE', `/campaigns/${id}`)).status, 409)
+})
+test('import previews, saves, skips duplicates and explains bad rows', async () => {
+  const csv = 'Full name,Job title,Company,LinkedIn URL,Employees\nNia Vale,VP Operations,Oak Co,linkedin.example/in/nia-vale/,"1,200"\nNia Vale,VP Operations,Oak Co,https://linkedin.example/in/nia-vale?x=1,1200\n,CEO,Oak Co,https://linkedin.example/in/x,5\nBo Lane,CEO,Oak Co,nope,5'
+  const dry = await call('rep', 'POST', '/leads/import', { csv, dry: true })
+  assert.deepEqual([dry.data.ready, dry.data.duplicates, dry.data.error_count], [1, 1, 2])
+  assert.equal(dry.data.preview[0].company_size, 1200)
+  assert.equal((await call('rep', 'GET', '/leads?q=Nia Vale')).data.total, 0)
+  await call('rep', 'POST', '/leads/import', { csv, dry: false })
+  assert.equal((await call('rep', 'GET', '/leads?q=Nia Vale')).data.total, 1)
+  assert.equal((await call('rep', 'POST', '/leads/import', { csv, dry: false })).data.ready, 0)
+  assert.equal((await call('rep', 'POST', '/leads/import', { csv: 'a,b\n1,2', dry: true })).status, 400)
+})
+test('search treats wildcards and quotes as text', async () => {
+  assert.equal((await call('rep', 'GET', '/leads?q=%25')).data.total, 0)
+  assert.equal((await call('rep', 'GET', `/leads?q=${encodeURIComponent(`' OR 1=1 --`)}`)).data.total, 0)
+})
+test('answering clears the conversation, and opted-out people cannot be answered', async () => {
+  const row = (await call('rep', 'GET', '/inbox')).data.rows.find((r: any) => r.intent !== 'opt_out')
+  assert.equal((await call('rep', 'POST', `/inbox/${row.lead_id}/reply`, { body: 'Tuesday at 10?' })).status, 201)
+  const after = (await call('rep', 'GET', `/inbox/${row.lead_id}`)).data
+  assert.equal(after.conversation.state, 'done')
+  assert.equal(after.messages.at(-1).body, 'Tuesday at 10?')
+  await call('rep', 'PATCH', `/inbox/${row.lead_id}`, { intent: 'opt_out' })
+  assert.equal((await call('rep', 'POST', `/inbox/${row.lead_id}/reply`, { body: 'Hi' })).status, 409)
+})
+test('analytics parts add up to the whole', async () => {
+  const a = (await call('rep', 'GET', '/analytics?days=90')).data
+  for (const part of ['campaigns', 'senders', 'industries', 'seniorities']) for (const k of ['invited', 'accepted', 'replied', 'meetings', 'won']) {
+    assert.equal(a[part].reduce((n: number, r: any) => n + r[k], 0), a.funnel[k], `${part}.${k}`)
+  }
+  assert.equal(a.weeks.reduce((n: number, w: any) => n + w.invite, 0), a.funnel.invited)
+  assert.equal(a.intents.reduce((n: number, r: any) => n + r.n, 0), a.funnel.replied)
+})
+test('bad input gets a 400, unknown things a 404', async () => {
+  assert.equal((await call('rep', 'POST', '/engine/advance', { hours: -1 })).status, 400)
+  assert.equal((await call('rep', 'GET', '/leads?sort=;drop')).status, 400)
+  assert.equal((await call('rep', 'GET', '/leads/999999')).status, 404)
+  assert.equal((await call('rep', 'GET', '/campaigns/abc')).status, 404)
+  assert.equal((await call('admin', 'PATCH', '/senders/1', { hour_start: 18, hour_end: 9 })).status, 400)
+})
