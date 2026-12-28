@@ -44,6 +44,11 @@ export class Auth {
     const ok = await verify(password, user?.pass_hash ?? DECOY)
     if (!user || !ok) throw new ApiError(401, 'That email and password don\'t match.')
     this.fails.delete(key)
+    return this.open(user)
+  }
+  /** Signs someone in without a password check. Only for a caller that has already decided they may come in. */
+  async open(user: Row) {
+    const now = Date.now()
     const token = hex(crypto.getRandomValues(new Uint8Array(32)))
     await this.db.run('DELETE FROM sessions WHERE expires_at<?', now)
     // Only a hash is stored: a leaked database holds no usable sessions.

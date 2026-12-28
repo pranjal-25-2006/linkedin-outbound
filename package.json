@@ -9,7 +9,8 @@
     "start": "node --disable-warning=ExperimentalWarning server/index.ts",
     "start:env": "node --env-file=.env --disable-warning=ExperimentalWarning server/index.ts",
     "test": "node --disable-warning=ExperimentalWarning --test \"server/test/*.test.ts\"",
-    "typecheck": "tsc"
+    "typecheck": "tsc",
+    "build:vercel": "node scripts/build-vercel.mjs"
   },
   "license": "MIT",
   "dependencies": {
@@ -29,6 +30,7 @@
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.4.0",
+    "esbuild": "^0.28.2",
     "typescript": "^7.1.2",
     "vite": "^8.4.6",
     "vite-plugin-singlefile": "^2.3.4"

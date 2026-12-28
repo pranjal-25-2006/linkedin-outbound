@@ -28,6 +28,8 @@ export interface AppOptions {
   post?: Post
   /** Rebuilds the demo workspace. Absent on a workspace with real data. */
   reset?: () => Promise<void>
+  /** A public demo: visitors pick a role instead of signing in, accounts are fixed, and the first visit of a day starts the data over. */
+  openDemo?: { enter(role: User['role']): Promise<User>; address(c: Context): string }
 }
 type Env = { Variables: { user: User } }
 const COOKIE = 'foreword_session'
@@ -36,7 +38,7 @@ const Ref = z.coerce.number().int().min(0).max(2_147_483_647).default(0)
 const Tag = z.string().trim().min(1, 'Write a tag first.').max(40)
 const Id = z.coerce.number().int().positive().max(2_147_483_647)
 
-export function createApp({ db, engine, clockMode, auth, fixedUser, secureCookies, post, reset }: AppOptions) {
+export function createApp({ db, engine, clockMode, auth, fixedUser, secureCookies, post, reset, openDemo }: AppOptions) {
   const app = new Hono<Env>()
   const now = async () => (clockMode === 'real' ? Date.now() : clock(db))
   const id = (c: Context) => { const r = Id.safeParse(c.req.param('id')); if (!r.success) throw new ApiError(404, 'Not found.'); return r.data }
@@ -69,12 +71,26 @@ export function createApp({ db, engine, clockMode, auth, fixedUser, secureCookie
     await next()
   })
 
-  api.get('/health', async (c) => { await db.get('SELECT 1'); return c.json({ ok: true }) })
+  api.get('/health', async (c) => { await db.get('SELECT 1'); return c.json({ ok: true, open_demo: !!openDemo }) })
   if (auth) {
+    const cookie = (c: Context, s: { token: string; maxAge: number }) => setCookie(c, COOKIE, s.token, { httpOnly: true, sameSite: 'Lax', secure: secureCookies, path: '/', maxAge: s.maxAge })
+    if (openDemo) {
+      const visits = new Map<string, { n: number; until: number }>()
+      api.post('/auth/demo', async (c) => {
+        const { role } = await body(c, z.object({ role: z.enum(['admin', 'rep']) }))
+        const who = openDemo.address(c), t = Date.now(), v = visits.get(who)
+        if (v && v.until > t && v.n >= 30) throw new ApiError(429, 'Too many visits from this address. Try again in an hour.')
+        if (visits.size > 5000) visits.clear()
+        visits.set(who, v && v.until > t ? { ...v, n: v.n + 1 } : { n: 1, until: t + HOUR })
+        const s = await auth.open(await openDemo.enter(role))
+        cookie(c, s)
+        return c.json({ user: s.user })
+      })
+    }
     api.post('/auth/login', async (c) => {
       const b = await body(c, z.object({ email: z.string().max(200), password: z.string().max(200) }))
       const s = await auth.login(b.email, b.password)
-      setCookie(c, COOKIE, s.token, { httpOnly: true, sameSite: 'Lax', secure: secureCookies, path: '/', maxAge: s.maxAge })
+      cookie(c, s)
       return c.json({ user: s.user })
     })
     api.post('/auth/logout', async (c) => { await auth.logout(getCookie(c, COOKIE)); deleteCookie(c, COOKIE, { path: '/' }); return c.json({ ok: true }) })
@@ -280,7 +296,7 @@ export function createApp({ db, engine, clockMode, auth, fixedUser, secureCookie
   api.delete('/replies/:id', async (c) => { await db.run('DELETE FROM saved_replies WHERE id=?', id(c)); return c.json({ ok: true }) })
 
   const Password = z.string().min(MIN_PASSWORD, `Use at least ${MIN_PASSWORD} characters.`).max(200)
-  const accounts = () => { if (!auth) throw new ApiError(409, 'Accounts are managed on the full version, not in this demo.') }
+  const accounts = () => { if (openDemo) throw new ApiError(409, 'Accounts are fixed in the public demo, because everyone shares it.'); if (!auth) throw new ApiError(409, 'Accounts are managed on the full version, not in this demo.') }
   api.get('/team', async (c) => { admin(c); return c.json(auth ? await listUsers(db) : [fixedUser]) })
   api.post('/team', async (c) => {
     admin(c); accounts()

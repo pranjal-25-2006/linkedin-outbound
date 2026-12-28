@@ -105,17 +105,26 @@ function Clock({ me }: { me: Any }) {
   </div>
 }
 
+const ROLES = [['admin', 'Priya Venn', 'Admin. Runs campaigns, limits and scoring'], ['rep', 'Marcus Hale', 'Sales rep. Works leads and replies']] as const
 function Login({ onDone }: { onDone: () => void }) {
   const [email, setEmail] = useState(''), [password, setPassword] = useState(''), [error, setError] = useState('')
   const [busy, run] = useBusy()
-  const submit = (e: FormEvent) => { e.preventDefault(); run(async () => { try { await api('POST', '/auth/login', { email, password }); onDone() } catch (x) { setError((x as Error).message) } }) }
+  const { data: health, error: down } = useApi('/health')
+  const enter = (path: string, b: unknown) => run(async () => { try { await api('POST', path, b); onDone() } catch (x) { setError((x as Error).message) } })
+  const submit = (e: FormEvent) => { e.preventDefault(); enter('/auth/login', { email, password }) }
   return <div className="login"><Dusk wide /><div className="pitch"><p className="brand"><Mark />Foreword</p><p>LinkedIn outreach your team can see: who was invited, who answered, and what it earned.</p></div>
-    <form onSubmit={submit}>
+    {!health && !down ? null : health?.open_demo ? <section className="enter">
+      <h1>Come in and try it</h1>
+      <p>Choose who you want to be. No password needed.</p>
+      {ROLES.map(([role, name, what]) => <button key={role} disabled={busy} onClick={() => enter('/auth/demo', { role })}><Avatar name={name} size={42} /><span><b>{name}</b><small>{what}</small></span></button>)}
+      {error && <p className="error" role="alert">{error}</p>}
+      <p className="hint">{busy ? 'Opening the workspace…' : 'Everyone in it is invented and nothing is sent to LinkedIn. All visitors share this demo and it starts over each day, so don’t add real names.'}</p>
+    </section> : <form onSubmit={submit}>
       <h1>Sign in</h1>
       <Field label="Email"><input id="email" type="email" autoComplete="username" required value={email} onChange={(e) => setEmail(e.target.value)} /></Field>
       <Field label="Password"><input id="password" type="password" autoComplete="current-password" required value={password} onChange={(e) => setPassword(e.target.value)} /></Field>
       {error && <p className="error" role="alert">{error}</p>}
       <button className="primary" disabled={busy}>Sign in</button>
       {!DEMO && <p className="hint">Accounts for the demo workspace are in the README.</p>}
-    </form></div>
+    </form>}</div>
 }

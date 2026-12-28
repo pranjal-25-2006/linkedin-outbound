@@ -170,3 +170,17 @@ test('admins manage accounts, a new password ends old sessions, and one admin al
   assert.equal((await call('admin', 'DELETE', `/team/${ada}`)).status, 409)
   assert.equal((await call('admin', 'DELETE', `/team/${sam}`)).status, 200)
 })
+test('the public demo lets a visitor pick a role, and keeps its shared accounts fixed', async () => {
+  const demo = createApp({
+    db, engine, clockMode: 'simulated', auth: new Auth(db), secureCookies: true, reset: () => seedDemo(db, END),
+    openDemo: { address: () => '1', enter: async (role) => (await db.get('SELECT id, email, name, role FROM users WHERE email=?', role === 'admin' ? 'a@x.example' : 'r@x.example')) as any },
+  })
+  const ask = (method: string, path: string, body?: unknown, cookie = '') => demo.request(`/api${path}`, { method, headers: { 'content-type': 'application/json', cookie }, body: body === undefined ? undefined : JSON.stringify(body) })
+  assert.equal((await ask('GET', '/me')).status, 401)
+  assert.equal((await ask('POST', '/auth/demo', { role: 'owner' })).status, 400)
+  const r = await ask('POST', '/auth/demo', { role: 'admin' }), cookie = r.headers.get('set-cookie')!.split(';')[0]!
+  assert.match(r.headers.get('set-cookie')!, /HttpOnly.*Secure/i)
+  assert.equal((await ask('GET', '/me', undefined, cookie)).status, 200)
+  assert.equal((await ask('POST', '/team', { name: 'Sam', email: 's@x.example', role: 'rep', password: 'long enough' }, cookie)).status, 409)
+  assert.equal((await call('', 'POST', '/auth/demo', { role: 'admin' })).status, 401) // not there on a normal server
+})

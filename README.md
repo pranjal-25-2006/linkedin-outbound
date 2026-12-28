@@ -83,6 +83,16 @@ Decisions worth a look:
 
 `npm run build:demo` makes a single HTML file. It holds the same API, rules and SQL, running on Postgres compiled to WebAssembly ([PGlite](https://pglite.dev)) in the browser. It needs no server, has no login, and starts over on reload.
 
+## The public demo on Vercel
+
+1. Import this repository at [vercel.com/new](https://vercel.com/new). `vercel.json` sets the build, so leave the settings as they are.
+2. In the project, open Storage and create a new Neon database in Singapore. That adds `DATABASE_URL`.
+3. Redeploy.
+
+Visitors pick a role instead of signing in, and all share one workspace. The first visit of each day (UTC) **wipes the database** and puts the demo back, so never point this build at a database you want to keep. Webhooks are never called from it.
+
+`npm run build:vercel` makes the build and [`server/vercel.ts`](server/vercel.ts) is the function. The normal server doesn't use either.
+
 ## Limits of this version
 
 - One workspace per database, and scheduling is in UTC.
