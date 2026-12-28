@@ -10,6 +10,8 @@ import { Engine } from './engine.ts'
 import { SimulatedChannel } from './channel.ts'
 import { demoNow, seedDemo } from './seed.ts'
 import { createApp } from './app.ts'
+import { deliver } from './webhooks.ts'
+import { post } from './post.ts'
 
 const env = process.env
 const PORT = Number(env.PORT ?? 8787)
@@ -49,7 +51,7 @@ const root = new Hono()
 root.use(secureHeaders({
   contentSecurityPolicy: { defaultSrc: [`'self'`], styleSrc: [`'self'`, `'unsafe-inline'`], imgSrc: [`'self'`, 'data:'], fontSrc: [`'self'`, 'data:'], frameAncestors: [`'none'`], objectSrc: [`'none'`], baseUri: [`'self'`] },
 }))
-root.route('/', createApp({ db, engine, clockMode, auth: new Auth(db), secureCookies: env.SECURE_COOKIES === 'true', reset: (await setting(db, 'demo', false)) ? seed : undefined }))
+root.route('/', createApp({ db, engine, clockMode, post, auth: new Auth(db), secureCookies: env.SECURE_COOKIES === 'true', reset: (await setting(db, 'demo', false)) ? seed : undefined }))
 if (existsSync('dist/index.html')) {
   const page = readFileSync('dist/index.html', 'utf8')
   const web = new Hono()
@@ -59,7 +61,7 @@ if (existsSync('dist/index.html')) {
 }
 
 if (clockMode === 'real') {
-  const work = async () => { try { await engine.tick(Date.now(), { skipMissed: true }) } catch (err) { console.error('Worker failed, will retry:', err) } }
+  const work = async () => { try { await engine.tick(Date.now(), { skipMissed: true }); await deliver(db, post) } catch (err) { console.error('Worker failed, will retry:', err) } }
   await work()
   setInterval(work, 60_000)
 }

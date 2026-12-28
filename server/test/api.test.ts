@@ -120,3 +120,53 @@ test('bad input gets a 400, unknown things a 404', async () => {
   assert.equal((await call('rep', 'GET', '/campaigns/abc')).status, 404)
   assert.equal((await call('admin', 'PATCH', '/senders/1', { hour_start: 18, hour_end: 9 })).status, 400)
 })
+test('the dashboard has every day of the period and the one before it, and its parts agree', async () => {
+  const o = (await call('rep', 'GET', '/overview?days=30')).data
+  assert.equal(o.days.length, 66)
+  const month = o.days.slice(-30), sum = (k: string) => month.reduce((n: number, d: any) => n + d[k], 0)
+  assert.equal(sum('invite'), o.funnel.invited)
+  assert.ok(sum('warm') > 0 && sum('warm') <= sum('reply'))
+  assert.equal(o.stages.filter((s: any) => s.stage !== 'won').reduce((n: number, s: any) => n + s.value, 0), o.open_value)
+  const parts = await Promise.all([1, 2, 3, 4].map((id) => call('rep', 'GET', `/overview?days=30&sender=${id}`)))
+  assert.equal(parts.reduce((n, p) => n + p.data.funnel.invited, 0), o.funnel.invited)
+  assert.equal((await call('rep', 'GET', '/overview?days=3')).status, 400)
+})
+test('tags are added once, filter the list, travel with the export and come off again', async () => {
+  const ids = (await call('rep', 'GET', '/leads?per=3')).data.rows.map((l: any) => l.id)
+  for (let i = 0; i < 2; i++) assert.equal((await call('rep', 'POST', '/leads/bulk', { ids, action: { type: 'tag', tag: 'Priority, EU' } })).status, 200)
+  const q = `tag=${encodeURIComponent('Priority, EU')}`, r = (await call('rep', 'GET', `/leads?${q}`)).data
+  assert.equal(r.total, 3)
+  assert.equal(r.rows[0].tags.filter((t: string) => t === 'Priority, EU').length, 1)
+  assert.match((await call('rep', 'GET', `/leads/export?${q}`)).data, /Priority, EU/)
+  assert.ok((await call('rep', 'GET', '/me')).data.tags.includes('Priority, EU'))
+  await call('rep', 'POST', '/leads/bulk', { ids: [ids[0]], action: { type: 'untag', tag: 'Priority, EU' } })
+  assert.deepEqual((await call('rep', 'PATCH', `/leads/${ids[1]}`, { tags: [] })).data.tags, [])
+  assert.equal((await call('rep', 'GET', `/leads?${q}`)).data.total, 1)
+})
+test('saved replies can be written, changed and removed, and a broken variable is refused', async () => {
+  const mine = async () => (await call('rep', 'GET', '/replies')).data.find((r: any) => r.name === 'Send the deck')
+  assert.equal((await call('rep', 'POST', '/replies', { name: 'Send the deck', intent: 'question', body: 'Hi {{nope}}' })).status, 400)
+  assert.equal((await call('rep', 'POST', '/replies', { name: 'Send the deck', intent: 'question', body: 'Here it is, {{firstName}}.' })).status, 201)
+  const { id } = await mine()
+  await call('rep', 'PUT', `/replies/${id}`, { name: 'Send the deck', intent: 'interested', body: 'Here you go, {{firstName}}.' })
+  assert.equal((await mine()).intent, 'interested')
+  await call('rep', 'DELETE', `/replies/${id}`)
+  assert.equal(await mine(), undefined)
+  assert.equal((await call('rep', 'PUT', `/replies/${id}`, { name: 'x', intent: 'question', body: 'y' })).status, 404)
+})
+test('admins manage accounts, a new password ends old sessions, and one admin always stays', async () => {
+  assert.equal((await call('rep', 'GET', '/team')).status, 403)
+  const person = { name: 'Sam', email: 'S@x.example', role: 'rep', password: 'long enough' }
+  assert.equal((await call('admin', 'POST', '/team', { ...person, password: 'short' })).status, 400)
+  assert.equal((await call('admin', 'POST', '/team', person)).status, 201)
+  assert.equal((await call('admin', 'POST', '/team', person)).status, 409)
+  const team = (await call('admin', 'GET', '/team')).data
+  assert.equal(JSON.stringify(team).includes('pass_hash'), false)
+  const sam = team.find((u: any) => u.name === 'Sam').id, ada = team.find((u: any) => u.name === 'Ada').id
+  cookies.sam = (await call('', 'POST', '/auth/login', person)).headers.get('set-cookie')!.split(';')[0]!
+  await call('admin', 'PATCH', `/team/${sam}`, { password: 'another long one' })
+  assert.equal((await call('sam', 'GET', '/me')).status, 401)
+  assert.equal((await call('admin', 'PATCH', `/team/${ada}`, { role: 'rep' })).status, 409)
+  assert.equal((await call('admin', 'DELETE', `/team/${ada}`)).status, 409)
+  assert.equal((await call('admin', 'DELETE', `/team/${sam}`)).status, 200)
+})

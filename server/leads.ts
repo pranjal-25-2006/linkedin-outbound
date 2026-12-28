@@ -12,6 +12,7 @@ export const LeadQuery = z.object({
   stage: z.enum(STAGES).or(z.literal('')).default(''),
   industry: z.string().max(60).default(''),
   seniority: z.string().max(20).default(''),
+  tag: z.string().max(40).default(''),
   campaign: z.coerce.number().int().min(0).max(2_147_483_647).default(0),
   min_score: z.coerce.number().int().min(0).max(100).default(0),
   available: z.enum(['', '1']).default(''),
@@ -32,6 +33,7 @@ function where(f: LeadQuery): [string, Param[]] {
   if (f.stage) { w.push('l.stage=?'); p.push(f.stage) }
   if (f.industry) { w.push('l.industry=?'); p.push(f.industry) }
   if (f.seniority) { w.push('l.seniority=?'); p.push(f.seniority) }
+  if (f.tag) { w.push('?=ANY(l.tags)'); p.push(f.tag) }
   if (f.min_score) { w.push('l.score>=?'); p.push(f.min_score) }
   if (f.campaign) { w.push('EXISTS (SELECT 1 FROM enrollments e WHERE e.lead_id=l.id AND e.campaign_id=?)'); p.push(f.campaign) }
   if (f.available) w.push(`l.stage IN ('new','contacted') AND NOT EXISTS (SELECT 1 FROM enrollments e WHERE e.lead_id=l.id AND e.state IN ('active','waiting'))`)
@@ -53,14 +55,15 @@ export async function matchingIds(db: DB, f: LeadQuery) {
   return (await db.all<{ id: number }>(`SELECT l.id FROM leads l WHERE ${w} ORDER BY ${ORDER[f.sort]} LIMIT 5000`, ...p)).map((r) => r.id)
 }
 export async function exportCsv(db: DB, f: LeadQuery) {
-  const cols = ['first_name', 'last_name', 'title', 'company', 'industry', 'company_size', 'location', 'profile_url', 'score', 'stage', 'campaign']
+  const cols = ['first_name', 'last_name', 'title', 'company', 'industry', 'company_size', 'location', 'profile_url', 'score', 'stage', 'campaign', 'tags']
   const [w, p] = where(f)
   const rows = await db.all(`SELECT ${COLS} FROM leads l WHERE ${w} ORDER BY ${ORDER[f.sort]}`, ...p)
-  return toCsv([cols, ...rows.map((r) => cols.map((c) => r[c] ?? ''))])
+  return toCsv([cols, ...rows.map((r) => cols.map((c) => (c === 'tags' ? r.tags.join('; ') : r[c] ?? '')))])
 }
 export async function facets(db: DB) {
-  const r = await db.get(`SELECT COALESCE((SELECT json_agg(DISTINCT industry) FROM leads), '[]') industries, COALESCE((SELECT json_agg(DISTINCT seniority) FROM leads), '[]') seniorities`)
-  return { industries: r!.industries as string[], seniorities: r!.seniorities as string[] }
+  const r = await db.get(`SELECT COALESCE((SELECT json_agg(DISTINCT industry) FROM leads), '[]') industries, COALESCE((SELECT json_agg(DISTINCT seniority) FROM leads), '[]') seniorities,
+    COALESCE((SELECT json_agg(DISTINCT x) FROM leads, unnest(tags) x), '[]') tags`)
+  return { tags: r!.tags as string[], industries: r!.industries as string[], seniorities: r!.seniorities as string[] }
 }
 
 export async function getLead(db: DB, id: number): Promise<Row> {

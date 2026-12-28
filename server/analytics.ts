@@ -1,5 +1,5 @@
 import type { DB, Param, Row } from './db.ts'
-import { DAY, startOfWeek } from './domain/time.ts'
+import { DAY, startOfDay, startOfWeek } from './domain/time.ts'
 
 export interface Slice { from: number; to: number; campaign: number; sender: number }
 
@@ -53,18 +53,43 @@ export const pipeline = (db: DB) => db.all(`SELECT l.id, l.first_name, l.last_na
   WHERE l.stage IN ('meeting','proposal','won','lost') OR (l.stage='replied' AND NOT l.suppressed AND v.intent IN ('interested','question','referral'))
   ORDER BY l.stage_at DESC, l.id`)
 
-export async function overview(db: DB, now: number) {
-  const [counts, waiting, month] = await Promise.all([
+const WARM = `('interested','question','referral')`
+const DAILY = ['invite', 'accept', 'message', 'reply', 'warm', 'meeting', 'won'] as const
+
+/** The dashboard. `days` covers the chosen period, the one before it for comparison, and a week more so a 7-day average has a full week behind every point. */
+export async function overview(db: DB, now: number, f: { days: number; campaign: number; sender: number }) {
+  const to = startOfDay(now) + DAY, from = to - f.days * DAY, start = from - (f.days + 6) * DAY
+  const slice = { from, to, campaign: f.campaign, sender: f.sender }
+  const [cte, p] = cohort(slice)
+  const w = ['e.at>=?', 'e.at<?'], q: Param[] = [start, to]
+  if (f.campaign) { w.push('e.campaign_id=?'); q.push(f.campaign) }
+  if (f.sender) { w.push('e.sender_id=?'); q.push(f.sender) }
+  const base = startOfWeek(to - 1) - 11 * 7 * DAY
+  const [counts, waiting, reached, activity, intents, stages, trends, recent] = await Promise.all([
     db.get(`SELECT
-      (SELECT COUNT(*) FROM conversations WHERE state='open' AND intent IN ('interested','question','referral')) waiting_total,
+      (SELECT COUNT(*) FROM conversations WHERE state='open' AND intent IN ${WARM}) waiting_total,
       (SELECT COALESCE(SUM(deal_value),0) FROM leads WHERE stage IN ('meeting','proposal')) open_value,
       (SELECT COUNT(*) FROM leads WHERE stage IN ('meeting','proposal')) open_deals,
+      (SELECT MIN(at) FROM events) first_event,
       (SELECT COUNT(*) FROM leads l WHERE l.stage='new' AND NOT l.suppressed AND NOT EXISTS (SELECT 1 FROM enrollments e WHERE e.lead_id=l.id)) unassigned`),
     db.all(`SELECT v.*, l.first_name, l.last_name, l.title, l.company,
         (SELECT body FROM messages m WHERE m.lead_id=l.id AND m.direction='in' ORDER BY m.at DESC LIMIT 1) last
-      FROM conversations v JOIN leads l ON l.id=v.lead_id WHERE v.state='open' AND v.intent IN ('interested','question','referral')
-      ORDER BY CASE v.intent WHEN 'interested' THEN 0 WHEN 'question' THEN 1 ELSE 2 END, v.last_at LIMIT 6`),
-    funnel(db, { from: now - 30 * DAY, to: now + 1, campaign: 0, sender: 0 }),
+      FROM conversations v JOIN leads l ON l.id=v.lead_id WHERE v.state='open' AND v.intent IN ${WARM}
+      ORDER BY CASE v.intent WHEN 'interested' THEN 0 WHEN 'question' THEN 1 ELSE 2 END, v.last_at LIMIT 5`),
+    funnel(db, slice),
+    db.all(`SELECT (e.at-?::bigint)/?::bigint k, e.type, COUNT(*) n, COUNT(*) FILTER (WHERE e.type='reply' AND v.first_intent IN ${WARM}) warm
+      FROM events e LEFT JOIN conversations v ON v.enrollment_id=e.enrollment_id
+      WHERE e.type IN ('invite','accept','message','reply','meeting','won') AND ${w.join(' AND ')} GROUP BY 1, 2`, start, DAY, ...q),
+    db.all(`${cte} SELECT v.first_intent intent, COUNT(*) n FROM reached r JOIN conversations v ON v.enrollment_id=r.enrollment_id WHERE r.replied GROUP BY 1 ORDER BY n DESC, 1`, ...p),
+    db.all(`SELECT stage, COUNT(*) n, COALESCE(SUM(deal_value),0) value FROM leads WHERE stage IN ('meeting','proposal','won') GROUP BY stage`),
+    db.all(`SELECT campaign_id, (at-?::bigint)/?::bigint k, COUNT(*) n FROM events WHERE type='accept' AND at>=? AND campaign_id IS NOT NULL GROUP BY 1, 2`, base, 7 * DAY, base),
+    db.all(`SELECT e.id, e.at, e.type, e.lead_id, l.first_name, l.last_name, l.company, s.name sender FROM events e JOIN leads l ON l.id=e.lead_id LEFT JOIN senders s ON s.id=e.sender_id
+      WHERE e.type IN ('accept','reply','meeting','proposal','won') ORDER BY e.at DESC, e.id DESC LIMIT 8`),
   ])
-  return { ...counts, waiting, month }
+  const days: Row[] = []
+  for (let t = start; t < to; t += DAY) days.push({ day: t, ...Object.fromEntries(DAILY.map((k) => [k, 0])) })
+  for (const r of activity) { days[r.k]![r.type] = r.n; if (r.type === 'reply') days[r.k]!.warm = r.warm }
+  const trend: Record<number, number[]> = {}
+  for (const r of trends) if (r.k < 12) (trend[r.campaign_id] ??= Array(12).fill(0))[r.k] = r.n
+  return { ...counts, period: f.days, waiting, funnel: reached, days, intents, stages, trend, recent }
 }

@@ -1,6 +1,7 @@
 import type { DB, Row } from './db.ts'
 import { ApiError } from './errors.ts'
 
+export const MIN_PASSWORD = 10
 export interface User { id: number; email: string; name: string; role: 'admin' | 'rep' }
 const ITERATIONS = 210_000
 const SESSION_MS = 14 * 86_400_000
@@ -55,6 +56,27 @@ export class Auth {
     return u ? publicUser(u) : null
   }
   async logout(token: string | undefined) { if (token) await this.db.run('DELETE FROM sessions WHERE token_hash=?', await digest(token)) }
+}
+
+/** Accounts. At least one admin always stays, so nobody can lock the whole team out. */
+export const listUsers = (db: DB) => db.all('SELECT id, name, email, role, created_at FROM users ORDER BY id')
+const lastAdmin = async (db: DB, id: number) => !(await db.get(`SELECT 1 FROM users WHERE role='admin' AND id<>?`, id))
+export async function changeUser(root: DB, id: number, b: { role?: 'admin' | 'rep'; password?: string }) {
+  const hash = b.password && await hashPassword(b.password)
+  await root.tx(async (db) => {
+    await db.run('LOCK TABLE users IN SHARE ROW EXCLUSIVE MODE')
+    if (!(await db.get('SELECT 1 FROM users WHERE id=?', id))) throw new ApiError(404, 'That account no longer exists.')
+    if (b.role === 'rep' && await lastAdmin(db, id)) throw new ApiError(409, 'Someone has to stay admin.')
+    if (b.role) await db.run('UPDATE users SET role=? WHERE id=?', b.role, id)
+    if (hash) { await db.run('UPDATE users SET pass_hash=? WHERE id=?', hash, id); await db.run('DELETE FROM sessions WHERE user_id=?', id) }
+  })
+}
+export async function removeUser(root: DB, id: number) {
+  await root.tx(async (db) => {
+    await db.run('LOCK TABLE users IN SHARE ROW EXCLUSIVE MODE')
+    if (await lastAdmin(db, id)) throw new ApiError(409, 'Someone has to stay admin.')
+    await db.run('DELETE FROM users WHERE id=?', id)
+  })
 }
 const publicUser = (u: Row): User => ({ id: u.id, email: u.email, name: u.name, role: u.role })
 

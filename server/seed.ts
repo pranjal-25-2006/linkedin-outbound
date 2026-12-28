@@ -190,6 +190,12 @@ export async function seedDemo(root: DB, end: number, seed = 11) {
     await insertMany(db, 'sim_queue', ['at', 'kind', 'enrollment_id', 'body'], channel.queue.map((q) => ({ ...q, enrollment_id: q.enrollmentId })))
     await insertMany(db, 'saved_replies', ['name', 'intent', 'body'], REPLIES.map(([name, intent, body]) => ({ name, intent, body })))
     await createCampaign(db, DRAFT, end - 2 * DAY)
+    const tag = (name: string, where: string) => db.run(`UPDATE leads SET tags=array_append(tags, ?) WHERE ${where}`, name)
+    await tag('Key account', `company_size>=1200 AND score>=80`)
+    await tag('Trade show', `id % 17 = 3`)
+    await tag('Referred', `id IN (SELECT lead_id FROM conversations WHERE first_intent='referral')`)
+    // Event numbers start again, so webhooks carry on from the new end.
+    await db.run('UPDATE webhooks SET cursor=(SELECT COALESCE(MAX(id),0) FROM events)')
     await saveSetting(db, 'clock', end)
     await saveSetting(db, 'demo', true)
     await saveSetting(db, 'score_rules', DEFAULT_RULES)

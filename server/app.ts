@@ -4,7 +4,8 @@ import { bodyLimit } from 'hono/body-limit'
 import { z } from 'zod'
 import { saveSetting, type DB, type Row } from './db.ts'
 import { ApiError } from './errors.ts'
-import type { Auth, User } from './auth.ts'
+import { changeUser, createUser, listUsers, MIN_PASSWORD, removeUser, type Auth, type User } from './auth.ts'
+import { deliver, HOOK_EVENTS, newSecret, ping, type Post } from './webhooks.ts'
 import { clock, type Engine } from './engine.ts'
 import { capacity, leadVars, STAGES } from './world.ts'
 import { INTENTS } from './domain/classify.ts'
@@ -23,15 +24,19 @@ export interface AppOptions {
   /** The in-browser demo has no login and passes its user here instead. */
   fixedUser?: User
   secureCookies?: boolean
+  /** Sends one webhook call. Absent in the in-browser demo, which never talks to the network. */
+  post?: Post
   /** Rebuilds the demo workspace. Absent on a workspace with real data. */
   reset?: () => Promise<void>
 }
 type Env = { Variables: { user: User } }
 const COOKIE = 'foreword_session'
 const Int = z.number().int().min(0).max(2_147_483_647)
+const Ref = z.coerce.number().int().min(0).max(2_147_483_647).default(0)
+const Tag = z.string().trim().min(1, 'Write a tag first.').max(40)
 const Id = z.coerce.number().int().positive().max(2_147_483_647)
 
-export function createApp({ db, engine, clockMode, auth, fixedUser, secureCookies, reset }: AppOptions) {
+export function createApp({ db, engine, clockMode, auth, fixedUser, secureCookies, post, reset }: AppOptions) {
   const app = new Hono<Env>()
   const now = async () => (clockMode === 'real' ? Date.now() : clock(db))
   const id = (c: Context) => { const r = Id.safeParse(c.req.param('id')); if (!r.success) throw new ApiError(404, 'Not found.'); return r.data }
@@ -79,6 +84,8 @@ export function createApp({ db, engine, clockMode, auth, fixedUser, secureCookie
     if (!user) throw new ApiError(401, 'Sign in to continue.')
     c.set('user', user)
     await next()
+    // Whatever that request changed may be news for a webhook. Nobody waits for it.
+    if (post && c.req.method !== 'GET' && c.res.ok) deliver(db, post).catch((err) => console.error('Webhooks:', err))
   })
 
   // Everything below needs a signed-in user.
@@ -101,7 +108,8 @@ export function createApp({ db, engine, clockMode, auth, fixedUser, secureCookie
     return c.json({ user: c.get('user'), clock: t, clockMode, channel: engine.channel.name, canReset: !!reset, hasLogin: !!auth, unread: unread!.n, variables: VARIABLES, intents: INTENTS, stages: STAGES, ...facets })
   })
   api.get('/overview', async (c) => {
-    const [o, s, all] = await Promise.all([now().then((t) => overview(db, t)), senders(), campaigns.listCampaigns(db)])
+    const f = z.object({ days: z.coerce.number().int().min(7).max(365).default(30), campaign: Ref, sender: Ref }).parse(c.req.query())
+    const [o, s, all] = await Promise.all([now().then((t) => overview(db, t, f)), senders(), campaigns.listCampaigns(db)])
     return c.json({ ...o, senders: s, campaigns: all })
   })
 
@@ -147,13 +155,16 @@ export function createApp({ db, engine, clockMode, auth, fixedUser, secureCookie
   api.post('/leads/bulk', async (c) => {
     const b = await body(c, z.object({
       ids: z.array(Int).max(5000).optional(), filter: z.record(z.string(), z.string()).optional(),
-      action: z.discriminatedUnion('type', [z.object({ type: z.literal('enroll'), campaign_id: Int }), z.object({ type: z.literal('suppress') }), z.object({ type: z.literal('unsuppress') })]),
+      action: z.discriminatedUnion('type', [z.object({ type: z.literal('enroll'), campaign_id: Int }), z.object({ type: z.literal('suppress') }), z.object({ type: z.literal('unsuppress') }),
+        z.object({ type: z.literal('tag'), tag: Tag }), z.object({ type: z.literal('untag'), tag: Tag })]),
     }))
     const ids = b.ids ?? (b.filter ? await leads.matchingIds(db, leads.LeadQuery.parse(b.filter)) : [])
     if (!ids.length) throw new ApiError(400, 'Choose at least one lead.')
     const a = b.action
     if (a.type === 'enroll') { const r = await campaigns.enroll(db, a.campaign_id, ids, await now()); await audit(c, 'leads.enroll', `${r.added} to ${a.campaign_id}`); return c.json(r) }
-    if (a.type === 'unsuppress') await db.run('UPDATE leads SET suppressed=FALSE WHERE id = ANY(?::int[])', ids)
+    if (a.type === 'tag') await db.run('UPDATE leads SET tags=array_append(tags, ?) WHERE id = ANY(?::int[]) AND NOT ?=ANY(tags)', a.tag, ids, a.tag)
+    else if (a.type === 'untag') await db.run('UPDATE leads SET tags=array_remove(tags, ?) WHERE id = ANY(?::int[])', a.tag, ids)
+    else if (a.type === 'unsuppress') await db.run('UPDATE leads SET suppressed=FALSE WHERE id = ANY(?::int[])', ids)
     else {
       const t = await now()
       await engine.forLeads(ids, t, (w) => { for (const l of w.leads.values()) if (!l.suppressed) w.suppress(l.id, t) })
@@ -163,10 +174,11 @@ export function createApp({ db, engine, clockMode, auth, fixedUser, secureCookie
   })
   api.get('/leads/:id', async (c) => c.json(await leads.getLead(db, id(c))))
   api.patch('/leads/:id', async (c) => {
-    const b = await body(c, z.object({ stage: z.enum(STAGES).optional(), deal_value: z.number().int().min(0).max(100_000_000).optional() }))
+    const b = await body(c, z.object({ stage: z.enum(STAGES).optional(), deal_value: z.number().int().min(0).max(100_000_000).optional(), tags: z.array(Tag).max(20).optional() }))
     const l = await leads.getLead(db, id(c)), t = await now()
     if (b.stage && b.stage !== l.stage) await engine.forLeads([l.id], t, (w) => w.setStage(l.id, b.stage!, t, b.deal_value))
     else if (b.deal_value !== undefined) await db.run('UPDATE leads SET deal_value=? WHERE id=?', b.deal_value, l.id)
+    if (b.tags) await db.run('UPDATE leads SET tags=?::text[] WHERE id=?', [...new Set(b.tags)], l.id)
     await audit(c, 'lead.update', `${l.id} ${b.stage ?? ''}`)
     return c.json(await leads.getLead(db, l.id))
   })
@@ -252,6 +264,74 @@ export function createApp({ db, engine, clockMode, auth, fixedUser, secureCookie
     await audit(c, 'scoring.update')
     return c.json(b)
   })
+  const Reply = z.object({ name: z.string().trim().min(1, 'Give the reply a name.').max(60), intent: z.enum(INTENTS), body: z.string().trim().min(1, 'Write the reply first.').max(4000) })
+  api.get('/replies', async (c) => c.json(await db.all('SELECT * FROM saved_replies ORDER BY id')))
+  const checked = async (c: Context) => {
+    const b = await body(c, Reply), issues = lint(b.body, 'message').filter((i) => i.level === 'error')
+    if (issues.length) throw new ApiError(400, issues[0]!.text)
+    return b
+  }
+  api.post('/replies', async (c) => { const b = await checked(c); await db.run('INSERT INTO saved_replies(name,intent,body) VALUES(?,?,?)', b.name, b.intent, b.body); return c.json({ ok: true }, 201) })
+  api.put('/replies/:id', async (c) => {
+    const b = await checked(c)
+    if (!(await db.run('UPDATE saved_replies SET name=?, intent=?, body=? WHERE id=?', b.name, b.intent, b.body, id(c)))) throw new ApiError(404, 'That reply no longer exists.')
+    return c.json({ ok: true })
+  })
+  api.delete('/replies/:id', async (c) => { await db.run('DELETE FROM saved_replies WHERE id=?', id(c)); return c.json({ ok: true }) })
+
+  const Password = z.string().min(MIN_PASSWORD, `Use at least ${MIN_PASSWORD} characters.`).max(200)
+  const accounts = () => { if (!auth) throw new ApiError(409, 'Accounts are managed on the full version, not in this demo.') }
+  api.get('/team', async (c) => { admin(c); return c.json(auth ? await listUsers(db) : [fixedUser]) })
+  api.post('/team', async (c) => {
+    admin(c); accounts()
+    const b = await body(c, z.object({ name: z.string().trim().min(1, 'Write a name.').max(80), email: z.email('That email address is not complete.').max(200), role: z.enum(['admin', 'rep']), password: Password }))
+    if (await db.get('SELECT 1 FROM users WHERE email=?', b.email.trim().toLowerCase())) throw new ApiError(409, 'Someone already uses that email.')
+    await createUser(db, b)
+    await audit(c, 'team.add', b.name)
+    return c.json({ ok: true }, 201)
+  })
+  api.patch('/team/:id', async (c) => {
+    admin(c); accounts()
+    const b = await body(c, z.object({ role: z.enum(['admin', 'rep']).optional(), password: Password.optional() }))
+    await changeUser(db, id(c), b)
+    await audit(c, 'team.update', String(id(c)))
+    return c.json({ ok: true })
+  })
+  api.delete('/team/:id', async (c) => {
+    admin(c); accounts()
+    if (id(c) === c.get('user').id) throw new ApiError(409, 'You can\'t remove your own account.')
+    await removeUser(db, id(c))
+    await audit(c, 'team.remove', String(id(c)))
+    return c.json({ ok: true })
+  })
+
+  const Hook = z.object({ name: z.string().trim().min(1, 'Give the webhook a name.').max(60), url: z.url({ protocol: /^https$/, error: 'Use a full https address.' }).max(500), events: z.array(z.enum(HOOK_EVENTS)).min(1, 'Choose at least one event.') })
+  api.get('/webhooks', async (c) => { admin(c); return c.json({ live: !!post, hooks: await db.all('SELECT id, name, url, events, secret, active, sent, last_at, last_error FROM webhooks ORDER BY id') }) })
+  api.post('/webhooks', async (c) => {
+    admin(c)
+    const b = await body(c, Hook)
+    await db.run('INSERT INTO webhooks(name,url,events,secret,cursor) VALUES(?,?,?::text[],?,(SELECT COALESCE(MAX(id),0) FROM events))', b.name, b.url, [...new Set(b.events)], newSecret())
+    await audit(c, 'webhook.add', b.name)
+    return c.json({ ok: true }, 201)
+  })
+  api.patch('/webhooks/:id', async (c) => {
+    admin(c)
+    const { active } = await body(c, z.object({ active: z.boolean() }))
+    // Switched back on, it starts from now instead of sending everything it missed.
+    if (!(await db.run('UPDATE webhooks SET active=?, last_error=\'\', cursor=CASE WHEN ? AND NOT active THEN (SELECT COALESCE(MAX(id),0) FROM events) ELSE cursor END WHERE id=?', active, active, id(c)))) throw new ApiError(404, 'That webhook no longer exists.')
+    return c.json({ ok: true })
+  })
+  api.post('/webhooks/:id/test', async (c) => {
+    admin(c)
+    const h = await db.get('SELECT * FROM webhooks WHERE id=?', id(c))
+    if (!h) throw new ApiError(404, 'That webhook no longer exists.')
+    if (!post) throw new ApiError(409, 'This demo never talks to the network. Webhooks send from the full version.')
+    const problem = await ping(h, post)
+    if (problem) throw new ApiError(400, `The test failed: ${problem}`)
+    return c.json({ ok: true })
+  })
+  api.delete('/webhooks/:id', async (c) => { admin(c); await db.run('DELETE FROM webhooks WHERE id=?', id(c)); await audit(c, 'webhook.remove', String(id(c))); return c.json({ ok: true }) })
+
   api.get('/audit', async (c) => { admin(c); return c.json(await db.all('SELECT * FROM audit ORDER BY id DESC LIMIT 100')) })
 
   api.post('/engine/advance', async (c) => {
