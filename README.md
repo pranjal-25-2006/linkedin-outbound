@@ -2,6 +2,8 @@
 
 A B2B LinkedIn outbound system: outreach campaigns, lead management, a shared inbox and sales analytics in one place. Full stack, in TypeScript, on Postgres ([Neon](https://neon.com)).
 
+**[Try it live](https://foreword-outbound.vercel.app)**: pick a person and walk in, no password. The data is wiped and made again each day.
+
 ![Dashboard](docs/overview.png)
 
 **Sending is simulated.** The people and companies are invented, and nothing reaches LinkedIn. Everything around that is real: the database, the scheduler, the limits, the API and the numbers. LinkedIn [restricts unapproved automation](https://www.linkedin.com/help/linkedin/answer/a1341387), so this project stops at a clean `Channel` interface instead of shipping a bot.
