@@ -1,39 +1,23 @@
-/** The static demo: the same Hono app, engine and SQL as the server, on SQLite compiled to WebAssembly. */
-import initSqlJs from 'sql.js/dist/sql-wasm-inline.js'
-import type { Statement } from 'sql.js'
-import { makeTx, SCHEMA, type DB } from '../../server/db.ts'
+/** The static demo: the same Hono app, rules and SQL as the server, on Postgres compiled to WebAssembly. */
+import { files } from 'virtual:pglite-files'
+import { migrate } from '../../server/db.ts'
+import { openPglite } from '../../server/db.pglite.ts'
 import { Engine } from '../../server/engine.ts'
 import { SimulatedChannel } from '../../server/channel.ts'
 import { createApp } from '../../server/app.ts'
 import { demoNow, seedDemo } from '../../server/seed.ts'
 
+const unpack = async (base64: string) => {
+  const bytes = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0))
+  return new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer()
+}
+
 export async function openDemo() {
-  const SQL = await initSqlJs()
-  const raw = new SQL.Database()
-  raw.exec('PRAGMA foreign_keys=ON;')
-  raw.exec(SCHEMA)
-  const cache = new Map<string, Statement>()
-  const prep = (sql: string) => {
-    let s = cache.get(sql)
-    if (!s) cache.set(sql, (s = raw.prepare(sql)))
-    return s
-  }
-  const all = (sql: string, p: (string | number | null)[]) => {
-    const s = prep(sql), out: any[] = []
-    s.bind(p)
-    while (s.step()) out.push(s.getAsObject())
-    s.reset()
-    return out
-  }
-  const db: DB = {
-    exec: (sql) => void raw.exec(sql),
-    run: (sql, ...p) => { prep(sql).run(p); return { changes: raw.getRowsModified(), id: all('SELECT last_insert_rowid() id', [])[0].id } },
-    get: (sql, ...p) => all(sql, p)[0],
-    all: (sql, ...p) => all(sql, p),
-    tx: makeTx((sql) => void raw.exec(sql)),
-  }
+  const [wasm, initdb, data] = await Promise.all([files.wasm, files.initdb, files.data].map(unpack)) as [ArrayBuffer, ArrayBuffer, ArrayBuffer]
+  const db = await openPglite({ pgliteWasmModule: await WebAssembly.compile(wasm), initdbWasmModule: await WebAssembly.compile(initdb), fsBundle: new Blob([data]) })
+  await migrate(db)
   const reset = () => seedDemo(db, demoNow(Date.now()))
-  reset()
-  const app = createApp({ db, engine: new Engine(db, new SimulatedChannel(db)), clockMode: 'simulated', reset, fixedUser: { id: 1, name: 'Priya Venn', email: 'admin@foreword.example', role: 'admin' } })
+  await reset()
+  const app = createApp({ db, engine: new Engine(db, new SimulatedChannel()), clockMode: 'simulated', reset, fixedUser: { id: 1, name: 'Priya Venn', email: 'admin@foreword.example', role: 'admin' } })
   return (path: string, init: RequestInit) => Promise.resolve(app.request(path, init))
 }

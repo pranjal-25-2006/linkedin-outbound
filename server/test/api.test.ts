@@ -1,6 +1,6 @@
 import { before, test } from 'node:test'
 import assert from 'node:assert/strict'
-import { openNodeDb } from '../db.node.ts'
+import { freshDb } from './db.ts'
 import { Auth, createUser } from '../auth.ts'
 import { Engine } from '../engine.ts'
 import { SimulatedChannel } from '../channel.ts'
@@ -8,8 +8,8 @@ import { createApp } from '../app.ts'
 import { seedDemo } from '../seed.ts'
 
 const END = Date.UTC(2026, 11, 18, 14)
-const db = openNodeDb(':memory:')
-const engine = new Engine(db, new SimulatedChannel(db))
+const db = await freshDb()
+const engine = new Engine(db, new SimulatedChannel())
 const app = createApp({ db, engine, clockMode: 'simulated', auth: new Auth(db), reset: () => seedDemo(db, END) })
 const cookies: Record<string, string> = {}
 async function call(who: string, method: string, path: string, body?: unknown) {
@@ -20,7 +20,7 @@ async function call(who: string, method: string, path: string, body?: unknown) {
 before(async () => {
   await createUser(db, { email: 'a@x.example', name: 'Ada', role: 'admin', password: 'correct horse' })
   await createUser(db, { email: 'r@x.example', name: 'Rex', role: 'rep', password: 'battery staple' })
-  seedDemo(db, END)
+  await seedDemo(db, END)
   for (const [who, email, password] of [['admin', 'A@x.example', 'correct horse'], ['rep', 'r@x.example', 'battery staple']] as const) {
     const r = await call('', 'POST', '/auth/login', { email, password })
     assert.equal(r.status, 200)
@@ -101,10 +101,22 @@ test('analytics parts add up to the whole', async () => {
   assert.equal(a.weeks.reduce((n: number, w: any) => n + w.invite, 0), a.funnel.invited)
   assert.equal(a.intents.reduce((n: number, r: any) => n + r.n, 0), a.funnel.replied)
 })
+test('two replies at the same moment cannot pass the daily message limit', async () => {
+  const rows = (await call('rep', 'GET', '/inbox')).data.rows.filter((r: any) => r.intent !== 'opt_out').slice(0, 6)
+  for (const r of rows) assert.equal(r.sender_id > 0, true)
+  const senders = (await call('admin', 'GET', '/senders')).data
+  for (const s of senders) await call('admin', 'PATCH', `/senders/${s.id}`, { daily_messages: Math.min(150, s.messagesToday + 1) })
+  const out = await Promise.all(rows.map((r: any) => call('rep', 'POST', `/inbox/${r.lead_id}/reply`, { body: 'Hello' })))
+  const allowed = new Set(rows.map((r: any) => r.sender_id)).size
+  assert.equal(out.filter((o) => o.status === 201).length, allowed)
+  assert.equal(out.filter((o) => o.status === 409).length, rows.length - allowed)
+})
 test('bad input gets a 400, unknown things a 404', async () => {
   assert.equal((await call('rep', 'POST', '/engine/advance', { hours: -1 })).status, 400)
   assert.equal((await call('rep', 'GET', '/leads?sort=;drop')).status, 400)
   assert.equal((await call('rep', 'GET', '/leads/999999')).status, 404)
+  assert.equal((await call('rep', 'GET', '/leads/99999999999')).status, 404)
+  assert.equal((await call('rep', 'POST', '/leads/1/notes', { body: 'a\u0000b' })).status, 400)
   assert.equal((await call('rep', 'GET', '/campaigns/abc')).status, 404)
   assert.equal((await call('admin', 'PATCH', '/senders/1', { hour_start: 18, hour_end: 9 })).status, 400)
 })

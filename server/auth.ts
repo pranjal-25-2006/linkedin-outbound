@@ -39,25 +39,25 @@ export class Auth {
     // Counted before the slow check, so parallel guesses can't slip past the limit.
     if (this.fails.size > 10_000) this.fails.clear()
     this.fails.set(key, { n: f && f.until > now ? f.n + 1 : 1, until: now + 15 * 60_000 })
-    const user = this.db.get('SELECT * FROM users WHERE email=?', key)
+    const user = await this.db.get('SELECT * FROM users WHERE email=?', key)
     const ok = await verify(password, user?.pass_hash ?? DECOY)
     if (!user || !ok) throw new ApiError(401, 'That email and password don\'t match.')
     this.fails.delete(key)
     const token = hex(crypto.getRandomValues(new Uint8Array(32)))
-    this.db.run('DELETE FROM sessions WHERE expires_at<?', now)
+    await this.db.run('DELETE FROM sessions WHERE expires_at<?', now)
     // Only a hash is stored: a leaked database holds no usable sessions.
-    this.db.run('INSERT INTO sessions VALUES(?,?,?)', await digest(token), user.id, now + SESSION_MS)
+    await this.db.run('INSERT INTO sessions VALUES(?,?,?)', await digest(token), user.id, now + SESSION_MS)
     return { token, maxAge: SESSION_MS / 1000, user: publicUser(user) }
   }
   async user(token: string | undefined): Promise<User | null> {
     if (!token) return null
-    const u = this.db.get('SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires_at>?', await digest(token), Date.now())
+    const u = await this.db.get('SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires_at>?', await digest(token), Date.now())
     return u ? publicUser(u) : null
   }
-  async logout(token: string | undefined) { if (token) this.db.run('DELETE FROM sessions WHERE token_hash=?', await digest(token)) }
+  async logout(token: string | undefined) { if (token) await this.db.run('DELETE FROM sessions WHERE token_hash=?', await digest(token)) }
 }
 const publicUser = (u: Row): User => ({ id: u.id, email: u.email, name: u.name, role: u.role })
 
 export async function createUser(db: DB, u: { email: string; name: string; role: 'admin' | 'rep'; password: string }) {
-  db.run('INSERT INTO users(email,name,role,pass_hash,created_at) VALUES(?,?,?,?,?)', u.email.trim().toLowerCase(), u.name, u.role, await hashPassword(u.password), Date.now())
+  await db.run('INSERT INTO users(email,name,role,pass_hash,created_at) VALUES(?,?,?,?,?)', u.email.trim().toLowerCase(), u.name, u.role, await hashPassword(u.password), Date.now())
 }

@@ -1,6 +1,6 @@
 # Foreword
 
-A B2B LinkedIn outbound system: outreach campaigns, lead management, a shared inbox and sales analytics in one place. Full stack, in TypeScript.
+A B2B LinkedIn outbound system: outreach campaigns, lead management, a shared inbox and sales analytics in one place. Full stack, in TypeScript, on Postgres ([Neon](https://neon.com)).
 
 ![Overview](docs/overview.png)
 
@@ -8,13 +8,22 @@ A B2B LinkedIn outbound system: outreach campaigns, lead management, a shared in
 
 ## Run it
 
-Needs Node 22.18 or later. No other services.
+Needs Node 22.18 or later.
 
 ```sh
 npm install
 npm run build
 npm start        # http://localhost:8787
 ```
+
+With no settings it uses an embedded Postgres in `./data`, so there is nothing to install. To use Neon, create a project there (one database for Foreword alone), copy its connection string into `.env`, and start with that file:
+
+```sh
+cp .env.example .env      # then set DATABASE_URL
+npm run start:env
+```
+
+The first start creates the tables and the demo workspace.
 
 | Demo account | Password | Can |
 |---|---|---|
@@ -23,7 +32,7 @@ npm start        # http://localhost:8787
 
 Press **Run 1 day** at the top to move the demo clock: invitations go out, people accept, replies arrive.
 
-Other commands: `npm run dev` (API and client with reload), `npm test`, `npm run typecheck`, `npm run build:demo` (see below). Settings are in `.env.example`. There is a `Dockerfile` too. The demo passwords are public, so set `DEMO=false` on anything reachable from the internet.
+Other commands: `npm run dev` (API and client with reload), `npm test` (set `TEST_DATABASE_URL` to use a real server), `npm run typecheck`, `npm run build:demo` (see below). Settings are in `.env.example`. There is a `Dockerfile` too, which needs `DATABASE_URL`. No AI service or API key is used anywhere. The demo passwords are public, so set `DEMO=false` on anything reachable from the internet.
 
 ## What it does
 
@@ -41,18 +50,21 @@ Other commands: `npm run dev` (API and client with reload), `npm test`, `npm run
 
 ```
 server/
-  engine.ts      the scheduler: what is due, within which limits, and what came back
+  world.ts       the outreach rules, in memory: what is due, within which limits, and what came back
+  engine.ts      loads the world, runs it and saves it, in one transaction
   channel.ts     the interface to the outside, and the simulated version of it
   app.ts         REST API (Hono, validated with Zod)
   auth.ts        accounts, sessions, roles
   campaigns.ts leads.ts analytics.ts   queries and rules per area
   domain/        pure functions: scoring, reply triage, templates, CSV, statistics
-  db.ts          schema; db.node.ts runs it on node:sqlite
+  db.ts          schema and query helpers; db.pg.ts connects to Neon, db.pglite.ts to embedded Postgres
 web/             React client
 ```
 
 Decisions worth a look:
 
+- **Few round trips.** The database is across a network, so the engine doesn't query lead by lead. It reads what it needs, applies the rules in memory and writes the changes in bulk. Three days of sending take 21 statements, however many leads move.
+- **Safe to run twice.** Runs and edits take one advisory lock per workspace inside their transaction. Two servers ticking at once do the work once, and a failed run leaves nothing half done. It works through Neon's connection pooler.
 - **Limits belong to people, not campaigns.** The engine works hour by hour, spreads what is left of the daily allowance over the working day, and counts the weekly allowance over a rolling seven days. After downtime a live server carries on from now instead of sending its backlog in a burst.
 - **One live sequence per lead**, enforced by a partial unique index and not only by code.
 - **A reply stops the sequence.** An out-of-office answer only delays it by a week. An opt-out puts the person on the do-not-contact list.
@@ -63,11 +75,11 @@ Decisions worth a look:
 
 ### The static demo
 
-`npm run build:demo` makes a single HTML file. It holds the same API, engine and SQL, running on SQLite compiled to WebAssembly in the browser. It needs no server, has no login, and starts over on reload.
+`npm run build:demo` makes a single HTML file. It holds the same API, rules and SQL, running on Postgres compiled to WebAssembly ([PGlite](https://pglite.dev)) in the browser. It needs no server, has no login, and starts over on reload.
 
 ## Limits of this version
 
 - One workspace per database, and scheduling is in UTC.
 - Reply triage is a set of rules in English, not a language model. A person can correct any label.
-- `CLOCK=real` runs the worker on the wall clock, still with the simulated channel. A real provider would implement `Channel` through a queue, because its calls would be asynchronous.
+- `CLOCK=real` runs the worker on the wall clock, still with the simulated channel. A real provider would implement `Channel` with an inbox and an outbox table, which `open` and `close` are there for.
 - Accounts are created by the seed or the first run. There is no screen for managing them yet.

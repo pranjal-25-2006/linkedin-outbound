@@ -1,11 +1,10 @@
 import { existsSync, mkdirSync, readFileSync } from 'node:fs'
-import { dirname } from 'node:path'
 import { serve } from '@hono/node-server'
 import { serveStatic } from '@hono/node-server/serve-static'
 import { Hono } from 'hono'
 import { secureHeaders } from 'hono/secure-headers'
-import { openNodeDb } from './db.node.ts'
-import { saveSetting, setting } from './db.ts'
+import { openPg } from './db.pg.ts'
+import { migrate, saveSetting, setting } from './db.ts'
 import { Auth, createUser } from './auth.ts'
 import { Engine } from './engine.ts'
 import { SimulatedChannel } from './channel.ts'
@@ -14,15 +13,21 @@ import { createApp } from './app.ts'
 
 const env = process.env
 const PORT = Number(env.PORT ?? 8787)
-const DB_PATH = env.DB_PATH ?? 'data/foreword.db'
 const DEMO = env.DEMO !== 'false'
 const clockMode = env.CLOCK === 'real' ? 'real' : 'simulated'
 
-if (DB_PATH !== ':memory:') mkdirSync(dirname(DB_PATH), { recursive: true })
-const db = openNodeDb(DB_PATH)
-const engine = new Engine(db, new SimulatedChannel(db))
+async function open() {
+  if (env.DATABASE_URL) return openPg(env.DATABASE_URL)
+  if (env.NODE_ENV === 'production') { console.error('Set DATABASE_URL to your Neon connection string.'); process.exit(1) }
+  console.log('DATABASE_URL is not set, so this uses an embedded Postgres in ./data. Set it to use Neon.')
+  mkdirSync('data', { recursive: true })
+  return (await import('./db.pglite.ts')).openPglite({ dataDir: 'data/postgres' })
+}
+const db = await open()
+await migrate(db)
+const engine = new Engine(db, new SimulatedChannel())
 
-if (!db.get('SELECT 1 FROM users')) {
+if (!(await db.get('SELECT 1 FROM users LIMIT 1'))) {
   if (DEMO) {
     await createUser(db, { email: 'admin@foreword.example', name: 'Priya Venn', role: 'admin', password: 'demo-admin' })
     await createUser(db, { email: 'rep@foreword.example', name: 'Marcus Hale', role: 'rep', password: 'demo-rep' })
@@ -32,19 +37,19 @@ if (!db.get('SELECT 1 FROM users')) {
       process.exit(1)
     }
     await createUser(db, { email: env.ADMIN_EMAIL, name: env.ADMIN_NAME ?? 'Admin', role: 'admin', password: env.ADMIN_PASSWORD! })
-    db.run(`INSERT INTO senders(name,title) VALUES(?,'')`, env.ADMIN_NAME ?? 'Admin')
+    await db.run(`INSERT INTO senders(name,title) VALUES(?,'')`, env.ADMIN_NAME ?? 'Admin')
   }
 }
 const seed = () => seedDemo(db, clockMode === 'real' ? Date.now() : demoNow(Date.now()))
-if (!setting(db, 'clock', 0)) {
-  if (DEMO) { console.log('Building the demo workspace…'); seed() } else saveSetting(db, 'clock', Date.now())
+if (!(await setting(db, 'clock', 0))) {
+  if (DEMO) { console.log('Building the demo workspace…'); await seed() } else await saveSetting(db, 'clock', Date.now())
 }
 
 const root = new Hono()
 root.use(secureHeaders({
   contentSecurityPolicy: { defaultSrc: [`'self'`], styleSrc: [`'self'`, `'unsafe-inline'`], imgSrc: [`'self'`, 'data:'], fontSrc: [`'self'`, 'data:'], frameAncestors: [`'none'`], objectSrc: [`'none'`], baseUri: [`'self'`] },
 }))
-root.route('/', createApp({ db, engine, clockMode, auth: new Auth(db), secureCookies: env.SECURE_COOKIES === 'true', reset: setting(db, 'demo', false) ? seed : undefined }))
+root.route('/', createApp({ db, engine, clockMode, auth: new Auth(db), secureCookies: env.SECURE_COOKIES === 'true', reset: (await setting(db, 'demo', false)) ? seed : undefined }))
 if (existsSync('dist/index.html')) {
   const page = readFileSync('dist/index.html', 'utf8')
   const web = new Hono()
@@ -54,9 +59,9 @@ if (existsSync('dist/index.html')) {
 }
 
 if (clockMode === 'real') {
-  const work = () => { try { engine.tick(Date.now(), { skipMissed: true }) } catch (err) { console.error('Worker failed, will retry:', err) } }
-  work()
+  const work = async () => { try { await engine.tick(Date.now(), { skipMissed: true }) } catch (err) { console.error('Worker failed, will retry:', err) } }
+  await work()
   setInterval(work, 60_000)
 }
 const server = serve({ fetch: root.fetch, port: PORT }, () => console.log(`Foreword is running on http://localhost:${PORT}`))
-for (const sig of ['SIGINT', 'SIGTERM'] as const) process.on(sig, () => server.close(() => { db.close(); process.exit(0) }))
+for (const sig of ['SIGINT', 'SIGTERM'] as const) process.on(sig, () => server.close(() => void db.close().finally(() => process.exit(0))))

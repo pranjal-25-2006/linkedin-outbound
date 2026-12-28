@@ -1,11 +1,10 @@
-import { saveSetting, TABLES, type DB, type Row } from './db.ts'
-import { Engine } from './engine.ts'
+import { insertMany, saveSetting, WORKSPACE, type DB, type Row } from './db.ts'
+import { leadVars, World } from './world.ts'
 import { SimulatedChannel } from './channel.ts'
-import { createCampaign, enroll, setCampaignStatus, type CampaignInput } from './campaigns.ts'
-import { insertLead } from './leads.ts'
+import { createCampaign, type CampaignInput } from './campaigns.ts'
+import { LEAD_COLS } from './leads.ts'
 import { DEFAULT_RULES, scoreLead, seniorityOf } from './domain/score.ts'
 import { render } from './domain/template.ts'
-import { leadVars } from './engine.ts'
 import { DAY, HOUR, isWeekend, startOfDay } from './domain/time.ts'
 import { pick, rng } from './domain/rng.ts'
 
@@ -82,82 +81,117 @@ export function demoNow(real: number) {
   return t
 }
 
-/** Clears the workspace (users stay) and plays twelve weeks through the real engine, so every number in the app comes from events. */
-export function seedDemo(db: DB, end: number, seed = 11) {
-  const r = rng(seed)
-  db.tx(() => {
-    for (const t of TABLES) db.run(`DELETE FROM ${t}`)
-    const start = startOfDay(end - 85 * DAY)
-    saveSetting(db, 'clock', start)
-    saveSetting(db, 'demo', true)
-    saveSetting(db, 'score_rules', DEFAULT_RULES)
-    SENDERS.forEach((s, i) => db.run('INSERT INTO senders(id,name,title,daily_invites,weekly_invites,daily_messages,hour_start,hour_end,warmup_from) VALUES(?,?,?,?,?,40,?,?,?)', i + 1, s.name, s.title, s.daily, s.weekly, s.start, s.end, s.warmup ? end - s.warmup * DAY : null))
-    REPLIES.forEach((x) => db.run('INSERT INTO saved_replies(name,intent,body) VALUES(?,?,?)', ...(x as [string, string, string])))
+/** Plays twelve weeks of outreach through the real rules, in memory, so every number in the app comes from an event. */
+export function buildDemo(end: number, seed = 11) {
+  const r = rng(seed), channel = new SimulatedChannel(seed), w = new World(channel)
+  const start = startOfDay(end - 85 * DAY), today = startOfDay(end)
+  SENDERS.forEach((s, i) => w.senders.set(i + 1, { id: i + 1, name: s.name, title: s.title, status: 'active', daily_invites: s.daily, weekly_invites: s.weekly, daily_messages: 40, hour_start: s.start, hour_end: s.end, warmup_from: s.warmup ? end - s.warmup * DAY : null }))
 
-    // A company is one record: the same industry, size and city for everyone who works there.
-    const companies = Object.entries(CO_B).flatMap(([industry, ends]) => CO_A.flatMap((a) => ends.map((b) => ({ company: `${a} ${b}`, industry, company_size: pick(r, SIZES), location: pick(r, CITIES) }))))
-    const quota: Record<string, number> = { Logistics: 270, Retail: 90, Wholesale: 345, 'Food and drink': 170, Manufacturing: 340, Software: 45 }
-    const pool: Record<string, number[]> = {}
-    const names = new Set<string>()
-    for (const [industry, n] of Object.entries(quota)) {
-      const cos = companies.filter((c) => c.industry === industry)
-      pool[industry] = []
-      while (pool[industry]!.length < n) {
-        const first_name = pick(r, FIRST), last_name = pick(r, LAST), key = `${first_name}-${last_name}`.toLowerCase()
-        if (names.has(key)) continue
-        names.add(key)
-        const title = pick(r, TITLES)
-        const l = { ...pick(r, cos), first_name, last_name, title, seniority: seniorityOf(title), profile_url: `https://linkedin.example/in/${key}` }
-        pool[industry]!.push(insertLead(db, { ...l, score: scoreLead(l, DEFAULT_RULES).score }, r() < 0.7 ? 'Prospect list' : 'CSV import', start))
+  // A company is one record: the same industry, size and city for everyone who works there.
+  const companies = Object.entries(CO_B).flatMap(([industry, ends]) => CO_A.flatMap((a) => ends.map((b) => ({ company: `${a} ${b}`, industry, company_size: pick(r, SIZES), location: pick(r, CITIES) }))))
+  const quota: Record<string, number> = { Logistics: 270, Retail: 90, Wholesale: 345, 'Food and drink': 170, Manufacturing: 340, Software: 45 }
+  const pool: Record<string, number[]> = {}, names = new Set<string>()
+  for (const [industry, n] of Object.entries(quota)) {
+    const cos = companies.filter((c) => c.industry === industry)
+    pool[industry] = []
+    while (pool[industry]!.length < n) {
+      const first_name = pick(r, FIRST), last_name = pick(r, LAST), key = `${first_name}-${last_name}`.toLowerCase()
+      if (names.has(key)) continue
+      names.add(key)
+      const title = pick(r, TITLES), id = names.size
+      const l = { ...pick(r, cos), id, first_name, last_name, title, seniority: seniorityOf(title), profile_url: `https://linkedin.example/in/${key}` }
+      w.leads.set(id, { ...l, score: scoreLead(l, DEFAULT_RULES).score, source: r() < 0.7 ? 'Prospect list' : 'CSV import', stage: 'new', stage_at: start, created_at: start, deal_value: 0, suppressed: false })
+      pool[industry]!.push(id)
+    }
+  }
+
+  const campaigns: Row[] = [], steps: Row[] = [], variants: Row[] = [], links: Row[] = []
+  const add = (i: number, count: number, at: number) => {
+    const p = PLANS[i]!, from = p.industries.map((x) => pool[x]!).sort((a, b) => b.length - a.length)[0]!
+    for (const lead_id of from.splice(0, count)) {
+      const id = w.enrollments.size + 1
+      w.enrollments.set(id, { id, campaign_id: i + 1, lead_id, sender_id: p.sender_ids[id % p.sender_ids.length], state: 'active', position: 0, due_at: at + p.steps[0]!.wait_days * DAY, created_at: at, last_step_id: null, last_variant_id: null, has_reply: false })
+    }
+  }
+  let last = start
+  for (let day = start; day < today; day += DAY) {
+    const ago = Math.round((today - day) / DAY)
+    PLANS.forEach((p, i) => {
+      if (ago === p.start) {
+        const own = p.steps.map((s, position) => {
+          const step = { id: steps.length + 1, campaign_id: i + 1, position, type: s.type, wait_days: s.wait_days, variants: [] as Row[] }
+          steps.push(step)
+          s.variants.forEach((v, j) => { const x = { id: variants.length + 1, step_id: step.id, label: 'AB'[j], body: v.body, archived: false }; variants.push(x); step.variants.push(x) })
+          return step
+        })
+        w.campaigns.set(i + 1, { id: i + 1, status: 'active', steps: own })
+        campaigns.push({ id: i + 1, name: p.name, goal: p.goal, created_at: day, started_at: day })
+        p.sender_ids.forEach((sender_id) => links.push({ campaign_id: i + 1, sender_id }))
       }
-    }
-
-    const engine = new Engine(db, new SimulatedChannel(db, seed))
-    const ids: number[] = []
-    for (let day = start; day < startOfDay(end); day += DAY) {
-      const now = day + 20 * HOUR
-      const ago = Math.round((startOfDay(end) - day) / DAY)
-      PLANS.forEach((p, i) => {
-        if (ago === p.start) ids[i] = createCampaign(db, p, day)
-        const running = ago <= p.start && ago > (p.pause ?? p.finish ?? 0)
-        if (running && (p.start - ago) % 7 === 0) {
-          const from = p.industries.map((x) => pool[x]!).sort((a, b) => b.length - a.length)[0]!
-          enroll(db, ids[i]!, from.splice(0, p.perWeek), day)
-        }
-        // A fresh batch, so the demo opens with work still queued.
-        if (ago === 4 && running && i !== 2) enroll(db, ids[i]!, pool[p.industries[0]!]!.splice(0, 110), day)
-        if (ago === p.start) setCampaignStatus(db, ids[i]!, 'active', day)
-        if (ago === p.pause) setCampaignStatus(db, ids[i]!, 'paused', day)
-        if (ago === p.finish) setCampaignStatus(db, ids[i]!, 'completed', day)
-      })
-      engine.tick(now)
-      if (!isWeekend(day)) teamDay(db, engine, now, ago, r)
-    }
-    engine.tick(end)
-    createCampaign(db, DRAFT, end - 2 * DAY)
-    db.run('DELETE FROM audit')
-  })
+      const c = w.campaigns.get(i + 1)
+      if (ago === p.pause) c!.status = 'paused'
+      if (ago === p.finish) {
+        c!.status = 'completed'
+        for (const e of w.enrollments.values()) if (e.campaign_id === i + 1 && (e.state === 'active' || e.state === 'waiting')) e.state = 'stopped'
+      }
+      if (c?.status !== 'active') return
+      if ((p.start - ago) % 7 === 0) add(i, p.perWeek, day)
+      if (ago === 4) add(i, 110, day) // a fresh batch, so the demo opens with work still queued
+    })
+    const now = day + 20 * HOUR
+    w.run(last, now)
+    last = now
+    if (!isWeekend(day)) teamDay(w, now, ago, r)
+  }
+  w.run(last, end)
+  return { w, channel, campaigns: campaigns.map((c) => ({ ...c, status: w.campaigns.get(c.id)!.status })), steps, variants, links }
 }
 
 /** What the invented sales team did that day: answered, booked, proposed, closed. The last few days are left for whoever opens the demo. */
-function teamDay(db: DB, engine: Engine, now: number, ago: number, r: () => number) {
+function teamDay(w: World, now: number, ago: number, r: () => number) {
   const at = now - HOUR
-  for (const c of db.all(`SELECT v.*, l.stage, l.suppressed FROM conversations v JOIN leads l ON l.id=v.lead_id WHERE v.state='open' AND v.last_at<?`, now - 10 * HOUR)) {
-    const warm = ['interested', 'question', 'referral'].includes(c.intent)
-    if (ago <= 5) continue
-    const answered = db.get(`SELECT 1 FROM events WHERE lead_id=? AND type='manual'`, c.lead_id)
-    if (warm && !c.suppressed && answered && c.stage === 'replied') {
-      engine.setStage(c.lead_id, 'meeting', at, 1000 * Math.round(6 + r() * 30))
-      db.run(`UPDATE conversations SET state='done', unread=0 WHERE lead_id=?`, c.lead_id)
-    } else if (!c.suppressed && c.stage === 'replied' && (warm || (c.intent === 'not_now' && r() < 0.6))) {
-      const lead = db.get('SELECT * FROM leads WHERE id=?', c.lead_id) as Row
-      const saved = db.get('SELECT body FROM saved_replies WHERE intent=?', c.intent)!
-      engine.reply(c.lead_id, render(saved.body, leadVars(lead)), at)
-    } else db.run(`UPDATE conversations SET state='done', unread=0 WHERE lead_id=?`, c.lead_id)
+  if (ago > 5) for (const c of w.conversations.values()) {
+    if (c.state !== 'open' || c.last_at >= now - 10 * HOUR) continue
+    const lead = w.leads.get(c.lead_id)!, warm = ['interested', 'question', 'referral'].includes(c.intent)
+    const answered = w.events.some((e) => e.type === 'manual' && e.lead_id === c.lead_id)
+    const done = () => Object.assign(c, { state: 'done', unread: false })
+    if (lead.suppressed || lead.stage !== 'replied') done()
+    else if (warm && answered) { w.setStage(c.lead_id, 'meeting', at, 1000 * Math.round(6 + r() * 30)); done() }
+    else if (warm || (c.intent === 'not_now' && r() < 0.6)) w.reply(c.lead_id, render(REPLIES.find((x) => x[1] === c.intent)![2]!, leadVars(lead)), at)
+    else done()
   }
-  for (const l of db.all(`SELECT * FROM leads WHERE stage IN ('meeting','proposal') AND stage_at<?`, now - 5 * DAY)) {
+  for (const l of w.leads.values()) {
+    if ((l.stage !== 'meeting' && l.stage !== 'proposal') || l.stage_at >= now - 5 * DAY) continue
     const x = r()
-    if (l.stage === 'meeting' && x < 0.16) engine.setStage(l.id, x < 0.11 ? 'proposal' : 'lost', at)
-    else if (l.stage === 'proposal' && x < 0.14) engine.setStage(l.id, x < 0.08 ? 'won' : 'lost', at)
+    if (l.stage === 'meeting' && x < 0.16) w.setStage(l.id, x < 0.11 ? 'proposal' : 'lost', at)
+    else if (l.stage === 'proposal' && x < 0.14) w.setStage(l.id, x < 0.08 ? 'won' : 'lost', at)
   }
+}
+
+/** Replaces the workspace with the demo. Accounts and sessions stay. */
+export async function seedDemo(root: DB, end: number, seed = 11) {
+  const { w, channel, campaigns, steps, variants, links } = buildDemo(end, seed)
+  await root.tx(async (db) => {
+    await db.run(`TRUNCATE ${WORKSPACE.join(', ')} RESTART IDENTITY`)
+    const put = async (table: string, cols: string[], rows: Row[]) => {
+      await insertMany(db, table, ['id', ...cols], rows)
+      await db.run(`SELECT setval(pg_get_serial_sequence('${table}', 'id'), (SELECT MAX(id) FROM ${table}))`)
+    }
+    await put('senders', ['name', 'title', 'status', 'daily_invites', 'weekly_invites', 'daily_messages', 'hour_start', 'hour_end', 'warmup_from'], [...w.senders.values()])
+    await put('leads', [...LEAD_COLS, 'stage', 'deal_value', 'suppressed'], [...w.leads.values()])
+    await put('campaigns', ['name', 'goal', 'status', 'created_at', 'started_at'], campaigns)
+    await insertMany(db, 'campaign_senders', ['campaign_id', 'sender_id'], links)
+    await put('steps', ['campaign_id', 'position', 'type', 'wait_days'], steps)
+    await put('variants', ['step_id', 'label', 'body', 'archived'], variants)
+    await put('enrollments', ['campaign_id', 'lead_id', 'sender_id', 'state', 'position', 'due_at', 'created_at', 'last_step_id', 'last_variant_id', 'has_reply'], [...w.enrollments.values()])
+    await insertMany(db, 'events', ['at', 'type', 'lead_id', 'enrollment_id', 'campaign_id', 'sender_id', 'step_id', 'variant_id'], w.events)
+    await insertMany(db, 'messages', ['lead_id', 'direction', 'author', 'body', 'at'], w.messages)
+    await insertMany(db, 'conversations', ['lead_id', 'enrollment_id', 'first_intent', 'intent', 'state', 'unread', 'last_at'], [...w.conversations.values()])
+    await insertMany(db, 'sim_queue', ['at', 'kind', 'enrollment_id', 'body'], channel.queue.map((q) => ({ ...q, enrollment_id: q.enrollmentId })))
+    await insertMany(db, 'saved_replies', ['name', 'intent', 'body'], REPLIES.map(([name, intent, body]) => ({ name, intent, body })))
+    await createCampaign(db, DRAFT, end - 2 * DAY)
+    await saveSetting(db, 'clock', end)
+    await saveSetting(db, 'demo', true)
+    await saveSetting(db, 'score_rules', DEFAULT_RULES)
+  })
 }
